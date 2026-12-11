@@ -1,0 +1,64 @@
+name: Bug Report
+description: Report a map capture, baking, 3D/2D inspector, or CLI issue in BWR Map Studio
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue with **BWR Map Studio**! If a map bake failed, please attach or paste the relevant lines from `%LOCALAPPDATA%\BWRMapStudio\work\<mapname>\last_error.log` (strip any personal paths if desired).
+
+  - type: input
+    id: studio_version
+    attributes:
+      label: BWR Map Studio Version & Package
+      description: Version tag and whether you used `Setup.exe`, `Portable.zip`, `CLI.zip`, or Python source.
+      placeholder: "v1.0.0 (Setup.exe)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: interface_mode
+    attributes:
+      label: Which interface were you using?
+      options:
+        - Desktop Studio GUI (BWR-MapStudio.exe)
+        - Mapper CLI (bwr-bake.exe)
+        - Both / Running from source
+    validations:
+      required: true
+
+  - type: input
+    id: map_name
+    attributes:
+      label: Map Name & Source
+      description: Internal `mp_*` map name and whether it is a custom map, ported MW2/CoD4 map, or Built-in map.
+      placeholder: "mp_my_map (custom usermap)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened & Steps to Reproduce
+      description: Describe the issue (for example, failed capture, disconnected spawns, bad jump/mantle link, or 3D viewer issue) and how to reproduce it.
+      placeholder: "1. Selected mp_my_map\n2. Clicked Bake Map\n3. Failed during Stage 3..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error Message, Readiness Warnings, or `last_error.log`
+      description: Paste any error banner text, readiness warnings, or lines from `%LOCALAPPDATA%\BWRMapStudio\work\<mapname>\last_error.log`.
+      placeholder: "Paste log snippet or readiness output here..."
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Quick Check
+      options:
+        - label: MW3 / Plutonium was completely closed before starting the capture/bake.
+        - label: I had at least 5 GB of free disk space available.

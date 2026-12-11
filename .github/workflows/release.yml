@@ -1,0 +1,181 @@
+name: Release BWR Map Studio
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version label (e.g. v1.0.0)"
+        required: false
+        default: "dev"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set release version
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $ver = "${{ github.ref_name }}"
+          } elseif ("${{ inputs.version }}") {
+            $ver = "${{ inputs.version }}"
+          } else {
+            $ver = "dev"
+          }
+          echo "version=$ver" >> $env:GITHUB_OUTPUT
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python build dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -m pip install --upgrade pip
+          pip install pyinstaller numpy shapely pyzstd pywebview
+
+      - name: Set up x86 MSVC build environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64_x86
+
+      - name: Syntax check Map Studio modules
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -m compileall -q tools
+
+      - name: Build frozen bwr-bake.exe (CLI) and BWR-MapStudio.exe (Desktop GUI)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python tools/mapstudio/build_cli.py --out build-cli --pyinstaller-python (Get-Command python).Source
+          python tools/mapstudio/build_studio.py --out build-studio --reuse-staged-bin build-cli/staged_bin --pyinstaller-python (Get-Command python).Source
+          if (-not (Test-Path "build-cli/dist/bwr-bake.exe")) {
+            throw "Expected build-cli/dist/bwr-bake.exe was not produced."
+          }
+          if (-not (Test-Path "build-studio/dist/BWR-MapStudio.exe")) {
+            throw "Expected build-studio/dist/BWR-MapStudio.exe was not produced."
+          }
+
+      - name: Verify frozen executable hygiene
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          @'
+          import sys
+          from pathlib import Path
+
+          for p in (Path("build-cli/dist/bwr-bake.exe"), Path("build-studio/dist/BWR-MapStudio.exe")):
+              raw = p.read_bytes()
+              low = raw.lower()
+              bad = []
+              for pat in (b"c:\\users\\", b"c:/users/"):
+                  if pat in low or pat.decode("ascii").encode("utf-16-le") in low:
+                      bad.append(pat.decode("ascii"))
+              if bad:
+                  print("HYGIENE FAIL:", p, bad)
+                  sys.exit(1)
+              print("Frozen exe hygiene PASS:", p, p.stat().st_size, "bytes")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw "Frozen executable hygiene check failed." }
+
+      - name: Package Setup.exe, Portable.zip, CLI.zip, and SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $outDir = "release-out"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          # 1. Stage Portable.zip (BWR-MapStudio.exe + README.md + CHANGELOG.md + inner SHA256SUMS.txt)
+          $portStage = Join-Path $outDir "stage-portable"
+          New-Item -ItemType Directory -Force -Path $portStage | Out-Null
+          Copy-Item "build-studio/dist/BWR-MapStudio.exe" (Join-Path $portStage "BWR-MapStudio.exe") -Force
+          foreach ($doc in @("README.md", "CHANGELOG.md")) {
+            if (Test-Path $doc) { Copy-Item $doc (Join-Path $portStage $doc) -Force }
+          }
+          $portInner = @()
+          foreach ($f in Get-ChildItem $portStage -File | Sort-Object Name) {
+            $h = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $portInner += "$h  $($f.Name)"
+          }
+          $portInner | Set-Content -Path (Join-Path $portStage "SHA256SUMS.txt") -Encoding ascii
+          $portableZip = Join-Path $outDir "BWR-MapStudio-$ver-Portable.zip"
+          Compress-Archive -Path "$portStage/*" -DestinationPath $portableZip -Force
+
+          # 2. Stage CLI.zip (bwr-bake.exe + README.md + CHANGELOG.md + inner SHA256SUMS.txt)
+          $cliStage = Join-Path $outDir "stage-cli"
+          New-Item -ItemType Directory -Force -Path $cliStage | Out-Null
+          Copy-Item "build-cli/dist/bwr-bake.exe" (Join-Path $cliStage "bwr-bake.exe") -Force
+          foreach ($doc in @("README.md", "CHANGELOG.md")) {
+            if (Test-Path $doc) { Copy-Item $doc (Join-Path $cliStage $doc) -Force }
+          }
+          $cliInner = @()
+          foreach ($f in Get-ChildItem $cliStage -File | Sort-Object Name) {
+            $h = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $cliInner += "$h  $($f.Name)"
+          }
+          $cliInner | Set-Content -Path (Join-Path $cliStage "SHA256SUMS.txt") -Encoding ascii
+          $cliZip = Join-Path $outDir "BWR-MapStudio-$ver-CLI.zip"
+          Compress-Archive -Path "$cliStage/*" -DestinationPath $cliZip -Force
+
+          # 3. Inno Setup 6 Windows Installer (BWR-MapStudio-<ver>-Setup.exe)
+          $isccCmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          $iscc = if ($isccCmd) { $isccCmd.Source } else { "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }
+          if (-not (Test-Path $iscc)) {
+            throw "Inno Setup compiler ISCC.exe not found at $iscc"
+          }
+          $distStage = Join-Path $outDir "stage-setup-dist"
+          New-Item -ItemType Directory -Force -Path $distStage | Out-Null
+          Copy-Item "build-studio/dist/BWR-MapStudio.exe" (Join-Path $distStage "BWR-MapStudio.exe") -Force
+          Copy-Item "build-cli/dist/bwr-bake.exe" (Join-Path $distStage "bwr-bake.exe") -Force
+          $distAbs = (Resolve-Path $distStage).Path
+          $outDirAbs = (Resolve-Path $outDir).Path
+          & $iscc "/DAppVersion=$ver" "/DDistDir=$distAbs" "/O$outDirAbs" "installer/bwr_mapstudio.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed building BWR-MapStudio-$ver-Setup.exe." }
+          $setupExe = Join-Path $outDir "BWR-MapStudio-$ver-Setup.exe"
+          if (-not (Test-Path $setupExe)) {
+            throw "Expected installer was not produced: $setupExe"
+          }
+
+          # 4. Top-level SHA256SUMS.txt
+          $sumLines = @()
+          foreach ($f in @($setupExe, $portableZip, $cliZip)) {
+            $hash = (Get-FileHash -Path $f -Algorithm SHA256).Hash.ToLowerInvariant()
+            $name = Split-Path -Leaf $f
+            $sumLines += "$hash  $name"
+          }
+          $sumLines | Set-Content -Path (Join-Path $outDir "SHA256SUMS.txt") -Encoding ascii
+          Get-Content (Join-Path $outDir "SHA256SUMS.txt")
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: BWR-MapStudio-${{ steps.meta.outputs.version }}
+          path: |
+            release-out/*.exe
+            release-out/*.zip
+            release-out/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-out/*.exe
+            release-out/*.zip
+            release-out/SHA256SUMS.txt
+          generate_release_notes: true

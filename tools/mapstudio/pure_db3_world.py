@@ -1,0 +1,750 @@
+"""Plutonium-independent pure-DB3 offline world builder for tracesvc and s1host.
+
+Constructs an offline IW5 world strictly from a map capture's own data files
+(``<stem>.data.bin``, ``<stem>.zones.bin``, ``<stem>.weap.bin``, ``<stem>.tpl``)
+and the unmodified DB3 ``iw5mp.exe`` image -- with ZERO Plutonium bootstrapper
+``0x12xxxxxx`` pages, ZERO ``684e8844-cells.json``, ZERO ``f1237`` dependency,
+and ZERO ``uchost`` / ``unicorn`` imports.
+
+Pass 2 R2 invariants handled explicitly:
+  1. Inline cmodels with ``cmodel + 0x1C == 0`` (100% of ZoneBuilder/OAT usermaps)
+     are patched to ``0x1C91788`` (``clipMap.info``) in the zone block so raw DB3
+     ``.text`` handles ``script_brushmodel`` traces with zero ``[0x00000024]`` faults.
+  2. Intact (or broken) glass scratch tables are synthesized from the capture's own
+     ``clipMap`` brushes array and wired into ``[0x1A39DF4]``, ``[0x1A39DFC]``,
+     and ``[0x1A39DEC]`` inside ``.data``.
+  3. Only the 3 pure-DB3 code stubs are applied (``__getptd_noexit`` ``0x73D16E``,
+     ``Sys_IsMainThread`` ``0x55FB70``, ``Sys_IsServerThread`` ``0x55F9A0``).
+  4. Any ``plugin_tls`` records in ``zones.bin`` are stripped.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import json
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+sys.path[:0] = [str(REPO / "tools" / "enginehost"), str(REPO / "tools" / "plugin")]
+
+import ehproto as ep  # noqa: E402
+import navmeasure_codec as nm  # noqa: E402
+
+DATA_VA = 0x008A8000
+DATA_LEN = 0x06384DFC
+
+CLIP_ROOT = 0x01C91780
+CLIP_INFO = CLIP_ROOT + 0x08          # 0x01C91788: global clipMap.info
+CMODEL_COUNT_OFF = 0x90               # [0x1C91810] u32 numSubModels
+CMODEL_PTR_OFF = 0x94                 # [0x1C91814] u32 cmodels ptr
+CMODEL_STRIDE = 0x48                  # 72 bytes per cmodel_t
+CMODEL_CLIP_OFF = 0x1C                # cmodel_t::clipInfo pointer
+
+BRUSH_COUNT_OFF = 0x38                # [0x1C917B8] u16 numBrushes
+BRUSH_PTR_OFF = 0x3C                  # [0x1C917BC] u32 brushes ptr
+BRUSH_STRIDE = 36                     # 36 bytes per cbrush_t (u16 glass id at +2)
+
+PARTITION_COUNT_OFF = 0x80            # [0x1C91800] u32 partitionCount
+TRACE_SLOT0 = 0x05A62DE8              # {u32 checkcount, u32 stamps_ptr}
+VALUE_TABLE = 0x01D6E380              # thread 0 value table (written at TLS_BLOCK + 8)
+BGS_VA = 0x01BA0EA0
+
+POOL_PTR = 0x008AB258
+POOL_COUNT = 0x008AAF78
+
+GENT = 0x01A66E28
+GENT_STRIDE = 0x274
+NGENT = 2048
+ENT_LINKED = 0x100
+ENT_LINKTYPE = 0x101
+ENT_MODEL = 0x8C
+ENT_CLIENT = 0x158
+ENT_CLASSNAME = 0x174
+SL_BASE_PTR = 0x01E32000
+
+S1_VA, S1_LEN = 0x01C918B0, 24604     # world sectors
+S2_VA, S2_LEN = 0x020FC1EC, 49176     # svEntity link records
+UNLINK_FN = 0x0057C830
+PMOVE_FN = 0x00424100
+VEL_SNAP_FN = 0x005CE820
+
+# Pure-DB3 code stubs (zero Plutonium 0x12xxxxxx pages)
+GETPTD_NOEXIT_VA = 0x0073D16E
+SYS_IS_MAIN_THREAD_VA = 0x0055FB70
+SYS_IS_SERVER_THREAD_VA = 0x0055F9A0
+PURE_DB3_STUBS: tuple[tuple[int, bytes], ...] = (
+    (GETPTD_NOEXIT_VA, b"\x33\xC0\xC3"),        # xor eax, eax; ret
+    (SYS_IS_MAIN_THREAD_VA, b"\x31\xC0\xC3"),   # xor eax, eax; ret
+    (SYS_IS_SERVER_THREAD_VA, b"\x31\xC0\xC3"), # xor eax, eax; ret
+)
+
+# Glass scratch blocks inside ep.SCRATCH (0x20000000..0x20100000)
+GLASS_PTR_OTHER = 0x01A39DEC
+GLASS_PTR_STRUCT = 0x01A39DF4
+GLASS_PTR_DESTROY = 0x01A39DFC
+GLASS_STRUCT_VA = ep.SCRATCH + 0x10000
+GLASS_DESTROY_VA = ep.SCRATCH + 0x10040
+GLASS_OTHER_VA = ep.SCRATCH + 0x10080
+GLASS_PIECES_VA = ep.SCRATCH + 0x10100
+GLASS_DAMAGE_TO_DESTROY = 100
+GLASS_OTHER_DEFAULT = 25
+
+# Pmove playerState offsets (DB3)
+PS_SPEED = 0x5C
+PS_FLAG_TIME_A = 0x57C
+PS_FLAG_TIME_B = 0x580
+PM_VA = ep.SCRATCH + 0x400
+
+# Fixed host virtual spans that capture heap blocks must never collide with
+HOST_FIXED: tuple[tuple[int, int], ...] = (
+    (ep.SCRATCH, ep.SCRATCH + ep.SCRATCH_LEN),
+    (ep.TRAP_BASE, ep.TRAP_BASE + ep.TRAP_LEN),
+    (ep.IMAGE_BASE, ep.IMAGE_END),
+)
+
+_SUBPROCESS_KW = dict(creationflags=0x08000000) if sys.platform == "win32" else {}
+
+
+def _u16(buf: bytes | bytearray, off: int) -> int:
+    return struct.unpack_from("<H", buf, off)[0]
+
+
+def _u32(buf: bytes | bytearray, off: int) -> int:
+    return struct.unpack_from("<I", buf, off)[0]
+
+
+def _sha256(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()
+
+
+def _pmove_step_stub(base: int) -> bytes:
+    """Clear pm_flags 0x8000 when cmd.serverTime > flag_time_b + flag_time_a, then jmp Pmove."""
+    c = bytearray()
+    c += b"\x8b\x44\x24\x04"                                    # mov eax, [esp+4]   (pm)
+    c += b"\x8b\x08"                                            # mov ecx, [eax]     (ps)
+    c += b"\x8b\x91" + struct.pack("<I", PS_FLAG_TIME_B)        # mov edx, [ecx+0x580]
+    c += b"\x03\x91" + struct.pack("<I", PS_FLAG_TIME_A)        # add edx, [ecx+0x57c]
+    c += b"\x39\x50\x04"                                        # cmp [eax+4], edx
+    c += b"\x7e\x07"                                            # jle skip
+    c += b"\x81\x61\x0c" + struct.pack("<I", 0xFFFF7FFF)        # and dword [ecx+0xc], ~0x8000
+    at = base + len(c)
+    c += b"\xe9" + struct.pack("<i", PMOVE_FN - (at + 5))       # jmp 0x424100
+    return bytes(c)
+
+
+def _free_slot_64k(ranges: list[tuple[int, int, bool]], lo: int = 0x40000000, hi: int = 0x60000000) -> int:
+    a = lo
+    for r0, r1, _x in sorted(ranges):
+        if r1 <= a:
+            continue
+        if r0 >= a + 0x10000:
+            break
+        a = (r1 + 0xFFFF) & ~0xFFFF
+    if a + 0x10000 > hi:
+        raise RuntimeError("No free 64 KiB slot in [0x40000000, 0x60000000) for Pmove step stub")
+    return a
+
+
+def _cut_reserve(writes: list[tuple[int, bytes]], extra: list[tuple[int, int, bool]]):
+    """Split writes and extra ranges around ep.DUMP_RESERVE (fixed committed host span)."""
+    r0, r1 = ep.DUMP_RESERVE
+    parts = []
+    for lo, hi, x in extra:
+        if lo < r0:
+            parts.append((lo, min(hi, r0), x))
+        if hi > r1:
+            parts.append((max(lo, r1), hi, x))
+    ranges = ep.extra_ranges(parts)
+    split = []
+    for a, d in writes:
+        cuts = [c for c in (r0, r1) if a < c < a + len(d)]
+        for s, e in zip([a] + cuts, cuts + [a + len(d)]):
+            split.append((s, d[s - a:e - a]))
+    return split, ranges
+
+
+def _sl_str(data: bytes | bytearray, sid: int) -> str:
+    base = _u32(data, SL_BASE_PTR - DATA_VA)
+    o = base + sid * 12 + 4 - DATA_VA
+    if not sid or not (0 <= o < len(data)):
+        return ""
+    return bytes(data[o:o + 64]).split(b"\x00", 1)[0].decode("latin1")
+
+
+def scan_entities(data: bytes | bytearray) -> list[dict[str, Any]]:
+    """List every entity slot with a non-empty classname in captured .data."""
+    out: list[dict[str, Any]] = []
+    for n in range(NGENT):
+        o = GENT + n * GENT_STRIDE - DATA_VA
+        cls = _sl_str(data, _u16(data, o + ENT_CLASSNAME))
+        if not cls:
+            continue
+        origin = struct.unpack_from("<3f", data, o + 0x138)
+        absmid = struct.unpack_from("<3f", data, o + 0x120)
+        abshalf = struct.unpack_from("<3f", data, o + 0x12C)
+        absmin = (absmid[0] - abshalf[0], absmid[1] - abshalf[1], absmid[2] - abshalf[2])
+        absmax = (absmid[0] + abshalf[0], absmid[1] + abshalf[1], absmid[2] + abshalf[2])
+        out.append({
+            "slot": n,
+            "classname": cls,
+            "linked": int(data[o + ENT_LINKED]),
+            "link_type": int(data[o + ENT_LINKTYPE]),
+            "contents": _u32(data, o + 0x11C),
+            "model": _u32(data, o + ENT_MODEL),
+            "client": _u32(data, o + ENT_CLIENT),
+            "origin": origin,
+            "absmin": absmin,
+            "absmax": absmax,
+        })
+    return out
+
+
+def load_capture(folder: Path, stem: str) -> dict[str, Any]:
+    """Load a map capture folder/stem without any Plutonium code/cell or f1237 files."""
+    folder = Path(folder)
+    data = bytearray(ep.read_stored(folder / f"{stem}.data.bin"))
+    if len(data) != DATA_LEN:
+        raise ValueError(f"{stem}.data.bin length {len(data):#x} != expected {DATA_LEN:#x}")
+    weap = ep.read_stored(folder / f"{stem}.weap.bin")
+    zones = nm.decode_zones(ep.read_stored(folder / f"{stem}.zones.bin"))
+    tpl = nm.decode_template(ep.read_stored(folder / f"{stem}.tpl"))
+
+    # Optional env file for FPU control word / MXCSR (defaults to standard x87 0x27F / MXCSR 0x1F80)
+    fcw, mxcsr = 0x27F, 0x1F80
+    env_files = sorted(folder.glob(f"{stem}.*.env.txt"))
+    if env_files:
+        env_d = nm.decode_env(env_files[0].read_text(encoding="utf-8", errors="replace"))
+        if "fpu_cw_before" in env_d:
+            fcw = int(env_d["fpu_cw_before"], 16)
+        if "mxcsr_before" in env_d:
+            mxcsr = int(env_d["mxcsr_before"], 16)
+
+    # Strip any plugin_tls records (pure DB3 has no plugin TLS)
+    stripped_tls = sum(1 for r in zones["records"] if r["kind"] == "plugin_tls")
+    zones["records"] = [r for r in zones["records"] if r["kind"] != "plugin_tls"]
+
+    # Map name from clipMap root name pointer or stem
+    mapname = ""
+    nmq_path = folder / f"{stem}.nmq"
+    nmr_files = ep.stored_glob(folder, f"{stem}.*.nmr")
+    if nmq_path.exists() and len(nmr_files) == 1:
+        try:
+            res = nm.decode_result(ep.read_stored(nmr_files[0]), ep.read_stored(nmq_path))
+            mapname = str(res.get("map") or "")
+        except Exception:
+            mapname = ""
+    if not mapname:
+        mapname = stem.split("-", 1)[1] if "-" in stem else stem
+
+    return {
+        "folder": folder,
+        "stem": stem,
+        "map": mapname,
+        "data": data,
+        "weap": weap,
+        "zones": zones,
+        "t": tpl,
+        "fcw": fcw,
+        "mxcsr": mxcsr,
+        "stripped_plugin_tls": stripped_tls,
+    }
+
+
+def _resolve_zone_blocks(cap: dict[str, Any]) -> list[tuple[str, int, bytearray]]:
+    """Resolve all zone_block and zone_ref records in ``zones.bin`` into mutable bytearrays."""
+    z = cap["zones"]
+    folder = cap["folder"]
+    refs: dict[str, dict[str, Any]] = {}
+    out: list[tuple[str, int, bytearray]] = []
+    for r in z["records"]:
+        if r.get("unreadable"):
+            raise RuntimeError(f"zone record {r['kind']} {r['name']} has {r['unreadable']} unreadable chunks")
+        if r["kind"] == "zone_block":
+            out.append((r["name"], r["va"], bytearray(r["bytes"])))
+        elif r["kind"] == "zone_ref":
+            f = r["ref_file"]
+            if f not in refs:
+                raw = ep.read_stored(folder / f)
+                if _sha256(raw) != r["ref_sha256"]:
+                    raise RuntimeError(f"zone_ref {f} sha256 mismatch")
+                refs[f] = nm.decode_zones(raw)
+            matches = [x for x in refs[f]["records"] if x["kind"] == "zone_block" and x["name"] == r["name"]]
+            if len(matches) != 1:
+                raise RuntimeError(f"zone_ref {r['name']} in {f}: expected 1 block, got {len(matches)}")
+            x = matches[0]
+            if r.get("live_sha256"):
+                ok, why = nm.zone_ref_check(r, x)
+                if not ok:
+                    raise RuntimeError(f"zone_ref drift check failed: {why}")
+            out.append((r["name"], x["va"], bytearray(x["bytes"])))
+    return out
+
+
+def _run_nhost_calls(
+    exe: Path,
+    nhost_exe: Path,
+    base_call: ep.Call,
+    extra_calls: list[ep.Call],
+    ranges: list[tuple[int, int, bool]],
+    tag: str,
+) -> list[ep.Result]:
+    """Run calls natively via nhost.exe --launch (zero unicorn/uchost)."""
+    with tempfile.TemporaryDirectory(prefix=f"puredb3-{tag}-") as tmp:
+        td = Path(tmp)
+        req_p = td / "req.ehq1"
+        res_p = td / "res.ehr1"
+        all_calls = [base_call, *extra_calls]
+        req_p.write_bytes(ep.encode_request(all_calls))
+        cmd = [str(nhost_exe), "--launch"]
+        if ranges:
+            cmd += ["--ranges", ep.ranges_arg(ranges)]
+        cmd += [str(exe), str(req_p), str(res_p)]
+        proc = subprocess.run(cmd, capture_output=True, text=True, **_SUBPROCESS_KW)
+        if proc.returncode != 0 or not res_p.is_file():
+            raise RuntimeError(f"nhost failed (rc={proc.returncode}): {proc.stdout} {proc.stderr}")
+        return ep.decode_result(res_p.read_bytes(), all_calls)[1:]
+
+
+@dataclass
+class PureDB3World:
+    """Self-contained pure-DB3 world usable by both tracesvc (nhost) and s1host (Pmove)."""
+
+    map: str
+    base: ep.Call
+    ranges: list[tuple[int, int, bool]]
+    stub_va: int
+    copy_va: int
+    template: dict[str, Any]
+    fcw: int
+    mxcsr: int
+    speed: int
+    cmodels_total: int = 0
+    cmodels_patched: int = 0
+    glass_pieces: int = 0
+    unlinked_clients: list[int] = field(default_factory=list)
+    stripped_plugin_tls: int = 0
+    notes: list[str] = field(default_factory=list)
+    base_bytes: bytes = field(init=False)
+    key: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.base_bytes = ep.encode_request([self.base])[8:]
+        h = hashlib.sha256(b"pure-db3-world v1")
+        h.update(self.base_bytes)
+        h.update(json.dumps([[lo, hi, bool(x)] for lo, hi, x in self.ranges]).encode())
+        self.key = h.hexdigest()
+
+
+def build_pure_db3_world(
+    folder: Path,
+    stem: str,
+    *,
+    mapname: str | None = None,
+    exe: Path = ep.EXE,
+    nhost_exe: Path | None = None,
+    patch_cmodel_clip: bool = True,
+    synthesize_glass: bool = True,
+    glass_broken: bool = False,
+    unlink_clients: bool = True,
+    keep_client_slot: int | None = None,
+) -> PureDB3World:
+    """Build a Plutonium-independent pure-DB3 world from a single map capture.
+
+    Parameters
+    ----------
+    patch_cmodel_clip:
+        When True (default), patches every inline cmodel with ``+0x1C == 0`` to
+        ``0x1C91788`` (Pass 2 R2 fix for ZoneBuilder/OAT usermaps). Set False only
+        for known-bad negative tests proving raw DB3 faults at ``[0x00000024]``.
+    unlink_clients:
+        When True, unlinks linked client slots via DB3 ``0x57C830`` using native
+        ``nhost.exe`` and folds the updated sector/link/entity bytes into ``base``.
+    keep_client_slot:
+        Optional client entity slot to keep linked (e.g. for Pmove pass-entity).
+    """
+    cap = load_capture(folder, stem)
+    mname = mapname or cap["map"]
+    data = bytearray(cap["data"])
+    notes: list[str] = []
+
+    # 1. .data setup: TLS index slot & CRT SSE2 check
+    struct.pack_into("<I", data, ep.TLS_INDEX_SLOT - DATA_VA, ep.TLS_INDEX)
+    for va in (ep.CRT_SSE2_LIBM, ep.CRT_SSE2_FTOL):
+        if _u32(data, va - DATA_VA) != 1:
+            struct.pack_into("<I", data, va - DATA_VA, 1)
+
+    # 2. Resolve zone blocks (block 3) and apply Pass 2 R2 cmodel +0x1C fix
+    zone_blocks = _resolve_zone_blocks(cap)
+    num_cmodels = _u32(data, CLIP_ROOT + CMODEL_COUNT_OFF - DATA_VA)
+    cmodels_ptr = _u32(data, CLIP_ROOT + CMODEL_PTR_OFF - DATA_VA)
+    cmodels_patched = 0
+    if num_cmodels > 1 and cmodels_ptr:
+        cm_bytes = num_cmodels * CMODEL_STRIDE
+        holder = next(
+            ((n, va, blob) for n, va, blob in zone_blocks if va <= cmodels_ptr and cmodels_ptr + cm_bytes <= va + len(blob)),
+            None,
+        )
+        if holder is None:
+            raise RuntimeError(f"{mname}: cmodels array ({num_cmodels} at {cmodels_ptr:#x}) not inside any zone block")
+        zname, zva, zblob = holder
+        base_off = cmodels_ptr - zva
+        for i in range(1, num_cmodels):
+            off = base_off + i * CMODEL_STRIDE + CMODEL_CLIP_OFF
+            if _u32(zblob, off) == 0:
+                if patch_cmodel_clip:
+                    struct.pack_into("<I", zblob, off, CLIP_INFO)
+                    cmodels_patched += 1
+        notes.append(
+            f"cmodels: {num_cmodels - 1} inline models in zone {zname}; "
+            f"patched +0x1C==0 -> {CLIP_INFO:#x} on {cmodels_patched}"
+            + (" (DISABLED for negative test)" if not patch_cmodel_clip else "")
+        )
+
+    # 3. Synthesize glass scratch tables from the capture's own clipMap brushes array
+    n_glass = 0
+    glass_writes: list[tuple[int, bytes]] = []
+    if synthesize_glass:
+        num_brushes = _u16(data, CLIP_ROOT + BRUSH_COUNT_OFF - DATA_VA)
+        brushes_ptr = _u32(data, CLIP_ROOT + BRUSH_PTR_OFF - DATA_VA)
+        if num_brushes > 0 and brushes_ptr:
+            b_bytes = num_brushes * BRUSH_STRIDE
+            b_holder = next(
+                ((va, blob) for _n, va, blob in zone_blocks if va <= brushes_ptr and brushes_ptr + b_bytes <= va + len(blob)),
+                None,
+            )
+            if b_holder is not None:
+                bva, bblob = b_holder
+                boff = brushes_ptr - bva
+                n_glass = max(_u16(bblob, boff + k * BRUSH_STRIDE + 2) for k in range(num_brushes))
+        # Always wire scratch structs (even when n_glass == 0, allocate 1 dummy slot safely)
+        piece_slots = max(n_glass, 1)
+        if glass_broken:
+            pieces_buf = b"".join(struct.pack("<H", 0xFFFF) + bytes(10) for _ in range(piece_slots))
+        else:
+            pieces_buf = bytes(12 * piece_slots)
+        glass_writes = [
+            (GLASS_STRUCT_VA, struct.pack("<II", GLASS_PIECES_VA, n_glass) + bytes(0x18)),
+            (GLASS_PIECES_VA, pieces_buf),
+            (GLASS_DESTROY_VA, bytes(0xC) + struct.pack("<I", GLASS_DAMAGE_TO_DESTROY) + bytes(0x10)),
+            (GLASS_OTHER_VA, bytes(0xC) + struct.pack("<I", GLASS_OTHER_DEFAULT) + bytes(0x10)),
+        ]
+        struct.pack_into("<I", data, GLASS_PTR_STRUCT - DATA_VA, GLASS_STRUCT_VA)
+        struct.pack_into("<I", data, GLASS_PTR_DESTROY - DATA_VA, GLASS_DESTROY_VA)
+        struct.pack_into("<I", data, GLASS_PTR_OTHER - DATA_VA, GLASS_OTHER_VA)
+        notes.append(f"glass: {n_glass} pieces synthesized {'broken' if glass_broken else 'intact'} in SCRATCH")
+
+    # 4. Collect heap pieces: zone blocks, heap_pools, mantle_trees, weapon blocks, trace stamps
+    heap: list[tuple[str, int, bytes]] = [(f"zone {n}", va, bytes(blob)) for n, va, blob in zone_blocks]
+    for r in cap["zones"]["records"]:
+        if r["kind"] == "heap_pool":
+            heap.append((f"heap_pool {r['id']}", r["va"], r["bytes"]))
+        elif r["kind"] == "mantle_tree":
+            heap.append((f"mantle_tree {r['id']}", r["va"], r["bytes"]))
+
+    rec_sz = 16 + 0x1000
+    weap = cap["weap"]
+    spans = [(n, va, va + len(b)) for n, va, b in heap]
+    for i in range(len(weap) // rec_sz):
+        k, table, ptr, have = struct.unpack_from("<IIII", weap, i * rec_sz)
+        if not have:
+            continue
+        if DATA_VA <= ptr < DATA_VA + DATA_LEN:
+            continue
+        if any(lo <= ptr and ptr + 0x1000 <= hi for _n, lo, hi in spans):
+            continue
+        blk = weap[i * rec_sz + 16:(i + 1) * rec_sz]
+        heap.append((f"weapon {k} ({table:#x})", ptr, blk))
+        spans.append((heap[-1][0], ptr, ptr + 0x1000))
+
+    # Derived trace stamps + TLS value table pointer
+    counter, stamps_va = struct.unpack_from("<II", data, TRACE_SLOT0 - DATA_VA)
+    n_part = _u32(data, CLIP_ROOT + PARTITION_COUNT_OFF - DATA_VA)
+    if not (counter and n_part and stamps_va):
+        raise RuntimeError(f"{mname}: invalid trace stamps state (counter={counter}, n_part={n_part}, va={stamps_va:#x})")
+    heap.append((f"trace_stamps ({n_part})", stamps_va, bytes(4 * n_part)))
+
+    # Validate non-overlapping heap blocks and ensure zero 0x12xxxxxx Plutonium addresses!
+    hs = sorted((va, va + len(b), n) for n, va, b in heap)
+    for (lo1, hi1, n1), (lo2, hi2, n2) in zip(hs, hs[1:]):
+        if hi1 > lo2:
+            raise RuntimeError(f"Heap overlap: {n1} ({lo1:#x}..{hi1:#x}) vs {n2} ({lo2:#x}..{hi2:#x})")
+    for lo, hi, n in hs:
+        if 0x12000000 <= lo < 0x13000000:
+            raise RuntimeError(f"Forbidden Plutonium 0x12xxxxxx range in pure DB3 world: {n} ({lo:#x})")
+        for flo, fhi in HOST_FIXED:
+            if not (hi <= flo or lo >= fhi):
+                raise RuntimeError(f"Heap block {n} ({lo:#x}..{hi:#x}) overlaps fixed host span {flo:#x}..{fhi:#x}")
+
+    # 5. Assemble writes & extra ranges (pure DB3: ZERO 0x12xxxxxx pages!)
+    writes: list[tuple[int, bytes]] = [
+        (DATA_VA, bytes(data)),
+        (ep.TLS_BLOCK + 8, struct.pack("<I", VALUE_TABLE)),
+        *glass_writes,
+        *PURE_DB3_STUBS,
+    ]
+    extra: list[tuple[int, int, bool]] = []
+    for _n, va, blob in heap:
+        writes.append((va, blob))
+        extra.append((va, va + len(blob), False))
+
+    # Allocate 64 KiB executable slot for Pmove step stub + playerState copy
+    stub_va = _free_slot_64k(ep.extra_ranges(extra))
+    copy_va = stub_va + 0x1000
+    writes.append((stub_va, _pmove_step_stub(stub_va)))
+    writes.append((copy_va, bytes(nm.PS_COPY)))
+    extra.append((stub_va, stub_va + 0x10000, True))
+
+    writes, ranges = _cut_reserve(writes, extra)
+    assert all(not (0x12000000 <= lo < 0x13000000) for lo, _hi, _x in ranges), "0x12xxxxxx range leaked!"
+
+    base_call = ep.Call(VEL_SNAP_FN, args=[ep.SCRATCH], writes=writes, flags=ep.FRESH | ep.BASE)
+
+    # 6. Unlink linked client entities (via native DB3 0x57C830) so world is clean
+    unlinked: list[int] = []
+    if unlink_clients:
+        client_slots = [
+            e["slot"] for e in scan_entities(data)
+            if e["linked"] == 1 and (e["client"] != 0 or e["slot"] < 18) and e["slot"] != keep_client_slot
+        ]
+        if client_slots:
+            nhost = nhost_exe or (ep.HOST_HOME / "bin" / "nhost.exe")
+            un_calls = [
+                ep.Call(UNLINK_FN, args=[GENT + n * GENT_STRIDE], flags=ep.FRESH | ep.STRICT)
+                for n in client_slots
+            ]
+            reads = [(S1_VA, S1_LEN), (S2_VA, S2_LEN)] + [
+                (GENT + n * GENT_STRIDE, GENT_STRIDE) for n in client_slots
+            ]
+            snap_call = ep.Call(VEL_SNAP_FN, args=[ep.SCRATCH], reads=reads, flags=ep.FRESH)
+            rs = _run_nhost_calls(exe, nhost, base_call, un_calls + [snap_call], ranges, tag="unlink")
+            for i, r in enumerate(rs):
+                if r.status != 0:
+                    raise RuntimeError(f"{mname}: client unlink call {i} faulted: {ep.describe(r)}")
+            after = rs[-1].reads
+            # Patch updated S1, S2, and unlinked entity slots into base writes
+            base_call.writes = list(base_call.writes) + [
+                (S1_VA, after[0]),
+                (S2_VA, after[1]),
+                *((GENT + n * GENT_STRIDE, b) for n, b in zip(client_slots, after[2:])),
+            ]
+            unlinked = client_slots
+            notes.append(f"unlinked {len(client_slots)} client slot(s): {client_slots}")
+
+    speed = struct.unpack_from("<i", cap["t"]["ps"], PS_SPEED)[0]
+    return PureDB3World(
+        map=mname,
+        base=base_call,
+        ranges=ranges,
+        stub_va=stub_va,
+        copy_va=copy_va,
+        template=cap["t"],
+        fcw=cap["fcw"],
+        mxcsr=cap["mxcsr"],
+        speed=speed,
+        cmodels_total=max(0, num_cmodels - 1),
+        cmodels_patched=cmodels_patched,
+        glass_pieces=n_glass,
+        unlinked_clients=unlinked,
+        stripped_plugin_tls=cap["stripped_plugin_tls"],
+        notes=notes,
+    )
+
+
+class PureS1Worker:
+    """Resident s1host.exe worker backed by PureDB3World (ZERO Plutonium pages, ZERO AFFINITY_MASK)."""
+
+    INIT_HDR = struct.Struct("<11I8s44s44sI")
+    STEP_CMD = struct.Struct("<ibbHI3f")
+    STEP_REP = struct.Struct("<6I")
+    STEP_OUT = struct.Struct("<104s5i")
+
+    def __init__(
+        self,
+        world: PureDB3World,
+        *,
+        s1host_exe: Path | None = None,
+        exe: Path = ep.EXE,
+        restore_bgs: bool = False,
+        work_dir: Path | None = None,
+    ) -> None:
+        self.world = world
+        self.restore_bgs = bool(restore_bgs)
+        s1 = Path(s1host_exe) if s1host_exe else (ep.HOST_HOME / "bin" / "s1host.exe")
+        if not s1.is_file():
+            raise FileNotFoundError(f"Missing {s1}")
+
+        self._tmp_obj = None
+        if work_dir is None:
+            self._tmp_obj = tempfile.TemporaryDirectory(prefix="pures1-")
+            self.work_dir = Path(self._tmp_obj.name)
+        else:
+            self.work_dir = Path(work_dir)
+            self.work_dir.mkdir(parents=True, exist_ok=True)
+
+        self.base_req = self.work_dir / "base.ehq1"
+        self.base_req.write_bytes(ep.encode_request([world.base]))
+        cmd = [str(s1), "--launch"]
+        if world.ranges:
+            cmd += ["--ranges", ep.ranges_arg(world.ranges)]
+        cmd += [str(exe), str(self.base_req)]
+
+        self.err_path = self.work_dir / "s1host.err"
+        self._err_file = open(self.err_path, "wb")
+        flags = subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS if sys.platform == "win32" else 0
+        self.proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=self._err_file,
+            creationflags=flags,
+        )
+        banner = self._read_exact(8)
+        if banner != b"S1RD\x01\x00\x00\x00":
+            self._err_file.flush()
+            err = self.err_path.read_bytes().decode("utf-8", "replace")
+            raise RuntimeError(f"s1host failed to start (banner={banner!r}): {err[-600:]}")
+        self._t0 = world.template["t0"]
+        self._event_seq = 0
+
+    def _read_exact(self, n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = self.proc.stdout.read(n - len(buf))
+            if not chunk:
+                self._err_file.flush()
+                err = self.err_path.read_bytes().decode("utf-8", "replace")
+                raise RuntimeError(f"s1host EOF reading {n} bytes: {err[-600:]}")
+            buf += chunk
+        return bytes(buf)
+
+    def init_state(
+        self,
+        origin: tuple[float, float, float],
+        yaw: float = 0.0,
+        pitch: float = 0.0,
+        stance: int = 0,
+        vel: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    ) -> tuple[int, int, int, int, int]:
+        t = self.world.template
+        ps = bytearray(t["ps"])
+        struct.pack_into("<i", ps, 0x00, int(self._t0))      # commandTime
+        struct.pack_into("<i", ps, 0x04, 0)                  # pm_type = PM_NORMAL
+        struct.pack_into("<i", ps, 0x08, 0)                  # pm_time = 0
+        struct.pack_into("<I", ps, 0x0C, 0)                  # pm_flags = 0 (clears PMF_FROZEN 0x800!)
+        struct.pack_into("<3f", ps, 0x1C, float(origin[0]), float(origin[1]), float(origin[2]))
+        struct.pack_into("<3f", ps, 0x28, float(vel[0]), float(vel[1]), float(vel[2]))
+        struct.pack_into("<i", ps, 0x5C, int(self.world.speed))
+        struct.pack_into("<3f", ps, 0x60, 0.0, 0.0, 0.0)     # delta_angles
+        struct.pack_into("<i", ps, 0x6C, 2046)               # groundEntityNum = world
+        struct.pack_into("<3f", ps, 0x70, 0.0, 0.0, 0.0)     # ladder_normal
+        struct.pack_into("<3f", ps, 0x158, float(pitch), float(yaw), 0.0)  # viewangles
+        struct.pack_into("<I", ps, 0x238, 0)                 # mantle_flags = 0
+        stance_w = _u32(ps, 0xF8) & ~0xC
+        if stance == 1:
+            stance_w |= 0x4
+        elif stance == 2:
+            stance_w |= 0x8
+        struct.pack_into("<I", ps, 0xF8, stance_w)
+
+        pm_type = struct.unpack_from("<i", ps, 0x04)[0]
+        pm_mask = 0x2810011 if pm_type < 8 else 0x810011
+        msg = struct.pack("<I", 1) + self.INIT_HDR.pack(
+            self.world.stub_va,
+            self.world.copy_va,
+            PM_VA,
+            BGS_VA,
+            len(t["bgs"]),
+            1 if self.restore_bgs else 0,
+            pm_mask,
+            int(self.world.speed),
+            int(self.world.fcw),
+            int(self.world.mxcsr),
+            ep.STRICT,
+            bytes(t["ent58"]),
+            bytes(t["oldcmd"]),
+            bytes(t["cmd"]),
+            nm.PS_COPY,
+        ) + bytes(ps)
+        self.proc.stdin.write(msg)
+        self.proc.stdin.flush()
+        status, s0, s1, s2, s3, s4 = struct.unpack("<I5i", self._read_exact(24))
+        if status != 0:
+            raise RuntimeError(f"s1host INIT_ROW failed: status={status}")
+        return (s0, s1, s2, s3, s4)
+
+    def step_batch(
+        self,
+        commands: list[tuple[int, int, int, int, tuple[float, float, float]]],
+        *,
+        return_all: bool = True,
+    ) -> tuple[tuple[int, ...], list[dict[str, Any]]]:
+        """Execute [(msec, fwd, right, buttons, (pitch, yaw, roll)), ...] via DB3 Pmove 0x424100."""
+        n = len(commands)
+        flags_out = 1 if return_all else 0
+        parts = [struct.pack("<III", 2, n, flags_out)]
+        for msec, fwd, right, buttons, (pitch, yaw, roll) in commands:
+            parts.append(self.STEP_CMD.pack(
+                int(msec), int(fwd), int(right), 0, int(buttons) & 0xFFFFFFFF,
+                float(pitch), float(yaw), float(roll),
+            ))
+        self.proc.stdin.write(b"".join(parts))
+        self.proc.stdin.flush()
+        head = self.STEP_REP.unpack(self._read_exact(self.STEP_REP.size))
+        done, last_status, fault_eip, fault_kind, fault_addr, trap_slot = head
+        count = done if return_all else (1 if done > 0 else 0)
+        raw = self._read_exact(count * self.STEP_OUT.size) if count else b""
+        steps: list[dict[str, Any]] = []
+        for i in range(count):
+            raw104 = raw[i * 124:i * 124 + 104]
+            v = nm.MOVE_STEP.unpack(raw104)
+            steps.append({
+                "command_time": v[0],
+                "origin": v[1:4],
+                "velocity": v[4:7],
+                "view": v[7:10],
+                "pm_flags": v[10],
+                "pm_type": v[11],
+                "pm_time": v[12],
+                "stance_bits": v[13],
+                "mantle_flags": v[14],
+                "ground_entity": v[15],
+                "raw104": raw104,
+            })
+        if last_status != 0:
+            raise RuntimeError(
+                f"s1host Pmove fault at step {done}: status={last_status} eip={fault_eip:#x} "
+                f"kind={fault_kind} addr={fault_addr:#x} trap={trap_slot:#x}"
+            )
+        return head, steps
+
+    def __enter__(self) -> PureS1Worker:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        try:
+            if self.proc.poll() is None:
+                try:
+                    self.proc.stdin.write(struct.pack("<I", 0))
+                    self.proc.stdin.flush()
+                    self.proc.stdin.close()
+                except OSError:
+                    pass
+                self.proc.wait(timeout=3)
+        except Exception:
+            self.proc.kill()
+        finally:
+            self._err_file.close()
+            if self._tmp_obj is not None:
+                self._tmp_obj.cleanup()

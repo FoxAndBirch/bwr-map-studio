@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>BWR Map Studio v2.3</title>
+  <link rel="stylesheet" href="studio.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Classic Win95/98 Frameless Window Titlebar + Command Toolbar -->
+    <header class="topbar">
+      <div class="win-titlebar">
+        <div class="win-titlebar-drag pywebview-drag-region" id="winTitleDrag">
+          <div class="brand">
+            <span class="brand-icon" aria-hidden="true"></span>
+            <span class="brand-title">BWR Map Studio</span>
+            <span class="brand-ver">v2.3</span>
+            <span class="brand-sep">-</span>
+            <span class="brand-sub" id="activeMapTitle">No Map Selected</span>
+          </div>
+        </div>
+        <div class="win-controls">
+          <button class="win-ctl win-ctl-min" id="btnWinMin" title="Minimize" aria-label="Minimize"></button>
+          <button class="win-ctl win-ctl-max" id="btnWinMax" title="Maximize / Restore" aria-label="Maximize"></button>
+          <button class="win-ctl win-ctl-close" id="btnWinClose" title="Close" aria-label="Close">X</button>
+        </div>
+      </div>
+      <div class="win-toolbar">
+        <div class="topbar-actions">
+          <button class="btn btn-ghost" id="btnSettings" title="Configure Plutonium and MW3 folders">Folders...</button>
+          <button class="btn btn-ghost" id="btnCleanCache" title="Clear temporary BWRMapStudio work cache">Clear Cache</button>
+          <span class="tb-sep" aria-hidden="true"></span>
+          <button class="btn btn-secondary" id="btnSaveMap" disabled title="Copy all 6 validated files into usermaps/<map>/botnav/">Save to Map Folder</button>
+          <button class="btn btn-primary" id="btnExportZip" disabled title="Export player-ready ZIP with all 6 shipping files + INSTALL.txt">Export .zip...</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main 3-Column Studio Body -->
+    <div class="workspace">
+      <!-- Left Map Sidebar -->
+      <aside class="sidebar">
+        <div class="sidebar-head">
+          <input type="text" id="mapSearch" class="input-search" placeholder="Filter maps (name or codename)..." autocomplete="off">
+          <button class="btn btn-icon" id="btnRefreshMaps" title="Refresh map list">R</button>
+        </div>
+        <div class="map-list" id="mapList">
+          <div class="empty-hint">Loading maps...</div>
+        </div>
+        <div class="sidebar-foot">
+          <button class="btn btn-accent btn-full" id="btnBakeMap" disabled>Bake Map</button>
+          <button class="btn btn-secondary btn-full" id="btnBakeAllUnbaked" disabled title="Sequentially bake all unbaked custom maps (skips Built-in and already-baked maps)">Bake All Unbaked</button>
+        </div>
+      </aside>
+
+      <!-- Center 3D WebGL2 / 2D Floor-Sliced Viewport -->
+      <main class="viewport-wrap">
+        <div class="canvas-toolbar">
+          <div class="layer-group">
+            <div class="seg-group" role="group" aria-label="Viewport Mode">
+              <button class="seg-btn active" id="btnView3D" title="3D Hardware WebGL2 Navviewer (V)">3D</button>
+              <button class="seg-btn" id="btnView2D" title="2D Top-Down Floor-Sliced Canvas (V)">2D</button>
+            </div>
+            <button class="btn btn-xs btn-secondary" id="btnFlyToggle" title="Toggle 3D Orbit / Fly camera (F)">Orbit</button>
+            <span class="pill pill-speed hidden" id="flySpeedPill" title="Fly speed (mouse wheel in Fly mode)">500 u/s</span>
+            <button class="btn btn-xs btn-secondary active-toggle" id="btnToggleLayers" title="Show or hide 3D/2D overlay controls">Overlays</button>
+            <select id="selColorMode" class="select-xs" title="Color navmesh areas by">
+              <option value="height">Color: Height</option>
+              <option value="zone">Color: BTZ Zone</option>
+              <option value="sky">Color: Sky Vis</option>
+              <option value="uniform">Color: Uniform</option>
+            </select>
+          </div>
+          <div class="view-group">
+            <span class="coord-readout" id="coordReadout">X: --  Y: --  Z: --</span>
+            <button class="btn btn-xs" id="btnZoomOut" title="Zoom out">-</button>
+            <button class="btn btn-xs" id="btnZoomIn" title="Zoom in">+</button>
+            <button class="btn btn-xs" id="btnResetView" title="Fit map to view">Fit</button>
+          </div>
+        </div>
+
+        <!-- Persistent Visible Bake Error Banner -->
+        <div class="error-banner hidden" id="errorBanner">
+          <div class="error-banner-head">
+            <div class="error-banner-summary">
+              <strong id="errorBannerTitle">Bake Failed</strong>
+              <span id="errorBannerMsg"></span>
+            </div>
+            <div class="error-banner-actions">
+              <button class="btn btn-xs btn-secondary" id="btnToggleErrorLog">Show Log</button>
+              <button class="btn btn-xs btn-ghost" id="btnDismissError">Dismiss</button>
+            </div>
+          </div>
+          <div class="error-banner-path hidden" id="errorBannerPath"></div>
+          <pre class="error-banner-log hidden" id="errorBannerLog"></pre>
+        </div>
+
+        <div class="canvas-stage" id="canvasStage">
+          <!-- Stacked absolute canvases prevent flex layout feedback and bottom-strip smear -->
+          <canvas id="mapCanvas3D" class="viewport-canvas"></canvas>
+          <canvas id="mapCanvasHud" class="viewport-canvas hud-canvas"></canvas>
+          <canvas id="mapCanvas" class="viewport-canvas hidden"></canvas>
+
+          <!-- Subtle Built-in Shipped Map Read-Only Badge -->
+          <div class="readonly-badge hidden" id="readonlyBadge" title="Shipped Bot Warfare Reborn navmesh inspected in read-only mode. Click Bake Custom Override to build editable local overrides.">
+            <span class="ro-dot"></span>Built-in Shipped Map (Read-Only)
+          </div>
+
+          <!-- Floating Navviewer Overlay Drawer (Win95 Tool Palette) -->
+          <div class="overlay-drawer" id="overlayDrawer">
+            <div class="drawer-winbar">Display Layers</div>
+            <div class="drawer-body">
+              <div class="drawer-sec">
+                <div class="drawer-title">Navmesh &amp; World</div>
+                <label class="ov-row"><input type="checkbox" id="layAreas" checked><span class="sw sw-area"></span><span>Areas</span><span class="ov-cnt" id="cntAreas">--</span></label>
+                <div class="ov-sub">
+                  <label class="ov-mini"><input type="checkbox" id="layAreaFill" checked><span>Fill</span></label>
+                  <label class="ov-mini"><input type="checkbox" id="layEdges" checked><span>Edges</span></label>
+                  <label class="ov-mini"><input type="checkbox" id="layPortals" checked><span class="sw sw-portal"></span><span>1-Way Drops</span></label>
+                </div>
+                <label class="ov-row"><input type="checkbox" id="layMesh" checked><span class="sw sw-mesh"></span><span>3D Graybox Mesh</span><span class="ov-cnt" id="cntMesh">--</span></label>
+                <label class="ov-row"><input type="checkbox" id="layViewblockers" checked><span class="sw sw-viewblocker"></span><span>Props &amp; Viewblockers</span><span class="ov-cnt" id="cntViewblockers">--</span></label>
+              </div>
+
+              <div class="drawer-sec">
+                <div class="drawer-title">Off-Mesh Links (Click to Toggle)</div>
+                <label class="ov-row"><input type="checkbox" id="layLinks" checked><span class="sw sw-drop"></span><span>All Links</span><span class="ov-cnt" id="cntLinks">--</span></label>
+                <div class="ov-sub-grid">
+                  <label class="ov-mini"><input type="checkbox" id="lkDrop" checked><span class="sw sw-drop"></span><span>Drop</span><em id="cntLkDrop">0</em></label>
+                  <label class="ov-mini"><input type="checkbox" id="lkPane" checked><span class="sw sw-pane"></span><span>Glass</span><em id="cntLkPane">0</em></label>
+                  <label class="ov-mini"><input type="checkbox" id="lkMantle" checked><span class="sw sw-mantle"></span><span>Mantle</span><em id="cntLkMantle">0</em></label>
+                  <label class="ov-mini"><input type="checkbox" id="lkLadder" checked><span class="sw sw-ladder"></span><span>Ladder</span><em id="cntLkLadder">0</em></label>
+                  <label class="ov-mini"><input type="checkbox" id="lkJump" checked><span class="sw sw-jump"></span><span>Jump</span><em id="cntLkJump">0</em></label>
+                  <label class="ov-mini"><input type="checkbox" id="lkDisabled" checked><span class="sw sw-disabled"></span><span>Off</span><em id="cntLkDisabled">0</em></label>
+                </div>
+              </div>
+
+              <div class="drawer-sec">
+                <div class="drawer-title">Tactical Layers</div>
+                <label class="ov-row"><input type="checkbox" id="layVantages" checked><span class="sw sw-vantage"></span><span>Vantages (.btc1)</span><span class="ov-cnt" id="cntVantages">0</span></label>
+                <label class="ov-row"><input type="checkbox" id="layZones"><span class="sw sw-zone"></span><span>Tactical Zones (.btz)</span><span class="ov-cnt" id="cntZones">0</span></label>
+                <label class="ov-row"><input type="checkbox" id="laySky"><span class="sw sw-sky"></span><span>Sky Shadows (.bsk1)</span><span class="ov-cnt" id="cntSky">0</span></label>
+                <label class="ov-row"><input type="checkbox" id="layFoliage"><span class="sw sw-foliage"></span><span>Foliage OBBs (.bvo1)</span><span class="ov-cnt" id="cntFoliage">0</span></label>
+                <label class="ov-row"><input type="checkbox" id="laySpawns" checked><span class="sw sw-spawn-ok"></span><span>Spawns &amp; Warnings</span><span class="ov-cnt" id="cntSpawns">0</span></label>
+                <label class="ov-row"><input type="checkbox" id="laySeeds" checked><span class="sw sw-seed"></span><span>Flood Seeds</span><span class="ov-cnt" id="cntSeeds">0</span></label>
+              </div>
+            </div>
+          </div>
+
+          <div class="legend-bar" id="legendBar">
+            <span class="leg-item"><i class="sw sw-drop"></i>Drop</span>
+            <span class="leg-item"><i class="sw sw-pane"></i>Glass</span>
+            <span class="leg-item"><i class="sw sw-mantle"></i>Mantle</span>
+            <span class="leg-item"><i class="sw sw-ladder"></i>Ladder</span>
+            <span class="leg-item"><i class="sw sw-jump"></i>Jump</span>
+            <span class="leg-item"><i class="sw sw-disabled"></i>Disabled</span>
+            <span class="leg-item"><i class="sw sw-vantage"></i>Vantage</span>
+            <span class="leg-item"><i class="sw sw-viewblocker"></i>Props/Block</span>
+            <span class="leg-item"><i class="sw sw-foliage"></i>Foliage</span>
+            <span class="leg-item"><i class="sw sw-spawn-ok"></i>Spawn</span>
+            <span class="leg-item"><i class="sw sw-seed"></i>Seed</span>
+          </div>
+
+          <div class="hint-bar" id="hintBar">
+            Orbit: L-Drag | Pan: R-Drag | Fly: F + WASD | Click Link: Toggle | Shift+Click: Add Flood Seed
+          </div>
+
+          <div class="tooltip hidden" id="canvasTooltip"></div>
+
+          <!-- Empty / Unbaked State Overlay (Win95 Dialog) -->
+          <div class="stage-overlay hidden" id="unbakedOverlay">
+            <div class="overlay-card">
+              <div class="win-dlg-title">
+                <h2 id="unbakedTitle">Unbaked Custom Map</h2>
+              </div>
+              <div class="win-dlg-body">
+                <p id="unbakedDesc">This map has no baked bot navmesh yet. Click below to capture and bake all 6 Bot Warfare Reborn layers in ~1.5 to 3 minutes.</p>
+                <button class="btn btn-accent" id="btnBakeFromOverlay">Bake Map Now</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Live Streaming Bake Progress Overlay (Win95 Dialog) -->
+          <div class="stage-overlay hidden" id="bakeOverlay">
+            <div class="overlay-card bake-card">
+              <div class="win-dlg-title bake-head">
+                <h2 id="bakeTitle">Baking Map...</h2>
+                <span class="bake-timer" id="bakeTimer">0.0 s</span>
+              </div>
+              <div class="win-dlg-body">
+                <div class="bake-stage-row">
+                  <span class="bake-stage-badge" id="bakeStageBadge">[1/8]</span>
+                  <p class="bake-stage" id="bakeStage">Starting isolated capture...</p>
+                  <span class="bake-pct" id="bakePctText">5%</span>
+                </div>
+                <div class="progress-track">
+                  <div class="progress-fill" id="bakeProgressFill" style="width: 5%"></div>
+                </div>
+                <pre class="bake-log" id="bakeLog"></pre>
+                <div class="bake-actions">
+                  <button class="btn btn-danger" id="btnCancelBake">Cancel Bake</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Bottom Z-Cut (3D) / Z-Slice (2D) Control Bar -->
+        <div class="zslice-bar">
+          <label class="toggle-chip chip-strong">
+            <input type="checkbox" id="chkAllFloors" checked>
+            <span id="allFloorsLabel">No Cut</span>
+          </label>
+          <div class="z-presets" id="zPresets"></div>
+          <div class="z-slider-group">
+            <span class="z-label"><span id="zSliderLabel">Z-Cut</span>: <strong id="zValText">Off</strong></span>
+            <input type="range" id="zSlider" min="-500" max="500" step="2" value="500" disabled>
+          </div>
+          <div class="z-band-group hidden" id="zBandGroup">
+            <span class="z-label">Band +/- <strong id="zBandText">96</strong> u</span>
+            <input type="range" id="zBandSlider" min="32" max="260" step="8" value="96">
+          </div>
+        </div>
+      </main>
+
+      <!-- Right Inspector Panel -->
+      <aside class="inspector">
+        <!-- Readiness Report Card -->
+        <section class="card" id="cardReadiness">
+          <div class="card-head">
+            <h3>Readiness Report</h3>
+            <span class="badge badge-muted" id="badgeReady">--</span>
+          </div>
+          <div class="stat-grid">
+            <div class="stat-box">
+              <span class="stat-label">Spawn Connectivity</span>
+              <span class="stat-val" id="statSpawns">--</span>
+            </div>
+            <div class="stat-box">
+              <span class="stat-label">Navmesh Areas</span>
+              <span class="stat-val" id="statAreas">--</span>
+            </div>
+            <div class="stat-box">
+              <span class="stat-label">Active Links</span>
+              <span class="stat-val" id="statLinks">--</span>
+            </div>
+            <div class="stat-box">
+              <span class="stat-label">Zones / Foliage OBBs</span>
+              <span class="stat-val" id="statZonesObbs">--</span>
+            </div>
+          </div>
+          <div class="meta-strip" id="statMetaStrip">Cache: -- | Bake Time: --</div>
+          <div class="subhead">Warnings (click to zoom)</div>
+          <div class="warn-list" id="warnList">
+            <div class="muted-note">No map loaded.</div>
+          </div>
+        </section>
+
+        <!-- Disabled Links Override Card -->
+        <section class="card">
+          <div class="card-head">
+            <h3>Link Overrides</h3>
+            <label class="inline-check" title="Automatically run ~0.3s offline repack when clicking a link">
+              <input type="checkbox" id="chkAutoRepack" checked>
+              <span>Auto-Repack</span>
+            </label>
+          </div>
+          <p class="card-desc" id="linkOverrideDesc">Click any link in 3D or 2D to disable or re-enable it (~0.3 s offline repack, zero server runs).</p>
+          <div class="chip-list" id="disabledLinksList">
+            <span class="muted-note">No disabled links.</span>
+          </div>
+          <div class="card-actions">
+            <button class="btn btn-sm btn-secondary" id="btnRepackLinks" disabled>Apply Repack</button>
+            <button class="btn btn-sm btn-ghost" id="btnClearLinks" disabled>Enable All</button>
+          </div>
+        </section>
+
+        <!-- Foliage Keywords Override Card -->
+        <section class="card">
+          <div class="card-head">
+            <h3>Foliage &amp; Blind-Spot Keywords</h3>
+            <span class="badge badge-muted" id="badgeObbs">-- OBBs</span>
+          </div>
+          <p class="card-desc">Add custom bush, hedge, or leaf material substrings so bots cannot see through them (~2.5 s offline repack).</p>
+          <div class="inline-form">
+            <input type="text" id="inputFoliage" class="input-text" placeholder="e.g. drygrass, razorwire">
+            <button class="btn btn-sm btn-secondary" id="btnAddFoliage" disabled>Add</button>
+          </div>
+          <div class="chip-list" id="foliageList">
+            <span class="muted-note">No custom foliage keywords.</span>
+          </div>
+          <div class="card-actions">
+            <button class="btn btn-sm btn-secondary" id="btnRepackFoliage" disabled>Repack Foliage</button>
+          </div>
+        </section>
+
+        <!-- Extra Flood Seed Points Card -->
+        <section class="card">
+          <div class="card-head">
+            <h3>Extra Flood Seed Points</h3>
+            <span class="badge badge-warn hidden" id="badgeRebake">Requires Floor Re-Bake</span>
+          </div>
+          <p class="card-desc">Shift+Click in 3D or 2D (or enter X, Y, Z) to seed disconnected playable rooms. Requires a full Re-Bake.</p>
+          <div class="seed-form">
+            <input type="number" id="seedX" class="input-num" placeholder="X" step="1">
+            <input type="number" id="seedY" class="input-num" placeholder="Y" step="1">
+            <input type="number" id="seedZ" class="input-num" placeholder="Z" step="1">
+            <button class="btn btn-sm btn-secondary" id="btnAddSeed" disabled>Add</button>
+          </div>
+          <div class="chip-list" id="seedsList">
+            <span class="muted-note">No extra seed points.</span>
+          </div>
+          <div class="card-actions">
+            <button class="btn btn-sm btn-accent" id="btnRebakeSeeds" disabled>Re-Bake Map</button>
+          </div>
+        </section>
+      </aside>
+    </div>
+
+    <!-- Classic Win95 Bottom Status Bar -->
+    <footer class="statusbar">
+      <div class="topbar-status">
+        <span class="pill pill-muted" id="pillGameStatus" title="IW5 game process check">Game: Idle</span>
+        <span class="pill pill-muted" id="pillDisk" title="Free disk space on work drive">Disk: --</span>
+        <span class="pill pill-muted" id="pillCache" title="Work cache size">Cache: --</span>
+      </div>
+      <div class="status-spacer">Ready</div>
+      <div class="status-grip" id="winResizeGrip" title="Drag to resize window" aria-hidden="true"></div>
+    </footer>
+  </div>
+
+  <!-- Settings Modal -->
+  <div class="modal-backdrop hidden" id="settingsModal">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2>Folders &amp; Paths</h2>
+        <button class="btn btn-icon" id="btnCloseSettings">X</button>
+      </div>
+      <div class="modal-body">
+        <div class="field-row">
+          <label for="setPlutDir">Plutonium Folder</label>
+          <div class="field-input-wrap">
+            <input type="text" id="setPlutDir" class="input-text" placeholder="%LOCALAPPDATA%\Plutonium">
+            <button class="btn btn-sm btn-secondary" id="btnPickPlut">Browse</button>
+          </div>
+          <span class="field-hint" id="hintPlutDir"></span>
+        </div>
+        <div class="field-row">
+          <label for="setGameDir">MW3 Game Folder (zone/&lt;lang&gt;/)</label>
+          <div class="field-input-wrap">
+            <input type="text" id="setGameDir" class="input-text" placeholder="Steam\steamapps\common\Call of Duty Modern Warfare 3">
+            <button class="btn btn-sm btn-secondary" id="btnPickGame">Browse</button>
+          </div>
+          <span class="field-hint" id="hintGameDir"></span>
+        </div>
+        <div class="field-row">
+          <label for="setWorkRoot">Work Cache Folder</label>
+          <div class="field-input-wrap">
+            <input type="text" id="setWorkRoot" class="input-text" placeholder="%LOCALAPPDATA%\BWRMapStudio\work">
+            <button class="btn btn-sm btn-secondary" id="btnPickWork">Browse</button>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" id="btnCancelSettings">Cancel</button>
+        <button class="btn btn-primary" id="btnSaveSettings">Save Folders</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification Stack -->
+  <div class="toast-stack" id="toastStack"></div>
+
+  <script src="studio.js"></script>
+</body>
+</html>
