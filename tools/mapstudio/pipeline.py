@@ -1140,6 +1140,7 @@ def bake_map(
     workers: int = 4,
     overrides_path: Path | None = None,
     progress_stream: Any = None,
+    audit_steep_walks: bool = False,
 ) -> dict[str, Any]:
     """Run the full Stage 2.1 unicorn-free bare-map pipeline and emit all outputs + repack_cache.npz."""
     stream = sys.stdout if progress_stream is None else progress_stream
@@ -1181,16 +1182,6 @@ def bake_map(
     # 2. Decode clipMap surfaces (mantles, ladders, unbreakable glass) + MapEnts trigger hazards
     t0 = time.perf_counter()
     surfaces = sd.decode_clipmap_surfaces(cap)
-    # Seed ladder tops so ladder-only roofs/decks are discovered cleanly by bare_floor
-    ladder_top_seeds: list[tuple[float, float, float]] = []
-    for f in surfaces["ladder_faces"]:
-        nh = f["normal"]
-        c = f["centre"]
-        zmax = float(f["z"][1])
-        zmid = float(f.get("zmid", zmax))
-        lean = float(f.get("lean", 0.0))
-        ct = c + nh * (lean * (zmax - zmid))
-        ladder_top_seeds.append((float(ct[0] - nh[0] * 24.0), float(ct[1] - nh[1] * 24.0), zmax + 12.0))
     t_surf = time.perf_counter() - t0
     _log(
         f"Decoded world + surfaces in {t_world + t_surf:.1f}s "
@@ -1212,8 +1203,9 @@ def bake_map(
         workers=workers,
         world=w,
         cap=cap,
-        extra_seeds=extra_seeds + ladder_top_seeds,
+        extra_seeds=extra_seeds,
         mantle_faces=surfaces["mantle_faces"],
+        ladder_faces=surfaces["ladder_faces"],
         hazards=pre_hazards,
     )
     t_bare = time.perf_counter() - t0
@@ -1222,6 +1214,30 @@ def bake_map(
         f"({bf_stats['kept_8u_cells']} cells, {bf_stats['spawns_snapped']}/{bf_stats['spawns_total']} spawns snapped, "
         f"hazard_rejected_8u={bf_stats.get('hazard_rejected_8u', 0)})"
     )
+
+    t_steep = 0.0
+    steep_diag: dict[str, Any] | None = None
+    if audit_steep_walks:
+        import polyareas
+        import steep_walk_audit as swa
+
+        t0 = time.perf_counter()
+        w_walk = layer1_bake._clone_world_broken_glass(w)
+        F_nav = polyareas.load(str(nav_p))
+        steep_forbid, steep_diag = swa.audit_steep_walks(
+            F_nav,
+            w_walk,
+            nhost_exe=nhost_exe,
+            s1host_exe=s1host_exe,
+            workers=workers,
+        )
+        n_dem = swa.demote_nav_forbid_joins(nav_p, steep_forbid)
+        steep_diag["demoted_in_nav"] = n_dem
+        t_steep = time.perf_counter() - t0
+        _log(
+            f"Steep uphill walk audit complete in {t_steep:.1f}s "
+            f"(tested={steep_diag['stage_c_tested']}, demoted={n_dem})"
+        )
 
     # Re-decode hazards using actual min floor Z for exact kill-plane on Layer 1 links
     nav_meta = layer1_bake.read_bnav_compact(nav_p)
@@ -1277,6 +1293,7 @@ def bake_map(
         v1=True,
         anchors=str(anc_p),
         strict18=True,
+        strict_forbid_twoway=audit_steep_walks,
     )
     kept_links = _align_kept_links_to_bna(base_bna_bytes, l1_links)
     frozen_clear = list(getattr(areafile.build, "v1_extra_clear", None) or ())
@@ -1397,6 +1414,7 @@ def bake_map(
         "world": round(t_world, 2),
         "surfaces": round(t_surf, 2),
         "bare_floor": round(t_bare, 2),
+        "steep_walk_audit": round(t_steep, 2),
         "layer1_s1host": round(t_l1, 2),
         "bna_bnm1": round(t_bna, 2),
         "bvo1": round(t_bvo1, 2),
@@ -1454,6 +1472,11 @@ def main() -> int:
     ap.add_argument("--s1host", type=Path, default=None)
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--overrides", type=Path, default=None)
+    ap.add_argument(
+        "--audit-steep-walks",
+        action="store_true",
+        help="Run live 3 ms steep uphill walk audit before Layer 1 baking (default OFF)",
+    )
     args = ap.parse_args()
     res = bake_map(
         args.map,
@@ -1465,6 +1488,7 @@ def main() -> int:
         s1host_exe=args.s1host,
         workers=args.workers,
         overrides_path=args.overrides,
+        audit_steep_walks=args.audit_steep_walks,
     )
     print(json.dumps(res, indent=2))
     return 0

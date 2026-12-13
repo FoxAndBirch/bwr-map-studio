@@ -639,21 +639,32 @@ class PureS1Worker:
         struct.pack_into("<i", ps, 0x00, int(self._t0))      # commandTime
         struct.pack_into("<i", ps, 0x04, 0)                  # pm_type = PM_NORMAL
         struct.pack_into("<i", ps, 0x08, 0)                  # pm_time = 0
-        struct.pack_into("<I", ps, 0x0C, 0)                  # pm_flags = 0 (clears PMF_FROZEN 0x800!)
+        pm_flags = 0
+        stance_w = _u32(ps, 0xF8) & ~0xC
+        vh_target = 60
+        vh_current = 60.0
+        if stance == 1:
+            pm_flags |= 0x2       # PMF_DUCKED (50u crouch hull from tick 0)
+            stance_w |= 0x4
+            vh_target = 40
+            vh_current = 40.0
+        elif stance == 2:
+            pm_flags |= 0x1       # PMF_PRONE (30u prone hull from tick 0)
+            stance_w |= 0x8
+            vh_target = 11
+            vh_current = 11.0
+        struct.pack_into("<I", ps, 0x0C, pm_flags)           # clears PMF_FROZEN 0x800, sets crouch/prone flag
         struct.pack_into("<3f", ps, 0x1C, float(origin[0]), float(origin[1]), float(origin[2]))
         struct.pack_into("<3f", ps, 0x28, float(vel[0]), float(vel[1]), float(vel[2]))
         struct.pack_into("<i", ps, 0x5C, int(self.world.speed))
         struct.pack_into("<3f", ps, 0x60, 0.0, 0.0, 0.0)     # delta_angles
         struct.pack_into("<i", ps, 0x6C, 2046)               # groundEntityNum = world
         struct.pack_into("<3f", ps, 0x70, 0.0, 0.0, 0.0)     # ladder_normal
-        struct.pack_into("<3f", ps, 0x158, float(pitch), float(yaw), 0.0)  # viewangles
-        struct.pack_into("<I", ps, 0x238, 0)                 # mantle_flags = 0
-        stance_w = _u32(ps, 0xF8) & ~0xC
-        if stance == 1:
-            stance_w |= 0x4
-        elif stance == 2:
-            stance_w |= 0x8
         struct.pack_into("<I", ps, 0xF8, stance_w)
+        struct.pack_into("<3f", ps, 0x158, float(pitch), float(yaw), 0.0)  # viewangles
+        struct.pack_into("<i", ps, 0x164, vh_target)         # viewHeightTarget (int32: 60/40/11)
+        struct.pack_into("<f", ps, 0x168, vh_current)        # viewHeightCurrent (float32: 60/40/11)
+        struct.pack_into("<I", ps, 0x238, 0)                 # mantle_flags = 0
 
         pm_type = struct.unpack_from("<i", ps, 0x04)[0]
         pm_mask = 0x2810011 if pm_type < 8 else 0x810011
@@ -748,3 +759,105 @@ class PureS1Worker:
             self._err_file.close()
             if self._tmp_obj is not None:
                 self._tmp_obj.cleanup()
+
+
+def selftest() -> int:
+    """Verify PureS1Worker.init_state crouch/prone packing and (when host binaries exist) live crouch soffit parity."""
+    # 1. Offline binary-layout check: stance=1 sets PMF_DUCKED (0x2), stance_bits 0x4, viewHeight 40/40.0
+    class _FakePipe:
+        def __init__(self) -> None:
+            self.buf = bytearray()
+
+        def write(self, data: bytes) -> int:
+            self.buf.extend(data)
+            return len(data)
+
+        def flush(self) -> None:
+            pass
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.stdin = _FakePipe()
+            self.stdout = None
+
+    import math
+    import types
+
+    ps_tpl = bytearray(nm.PS_COPY)
+    struct.pack_into("<I", ps_tpl, 0x0C, 0x800)  # PMF_FROZEN must be cleared
+    struct.pack_into("<i", ps_tpl, 0x164, 60)
+    struct.pack_into("<f", ps_tpl, 0x168, 60.0)
+    w_mock = types.SimpleNamespace(
+        template={
+            "t0": 1000,
+            "bgs": b"\x00" * 16,
+            "ent58": b"\x00" * 0x58,
+            "oldcmd": b"\x00" * 0x24,
+            "cmd": b"\x00" * 0x24,
+            "ps": bytes(ps_tpl),
+        },
+        speed=190,
+        fcw=0x27F,
+        mxcsr=0x1F80,
+        copy_va=0,
+        stub_va=0,
+    )
+    wk = PureS1Worker.__new__(PureS1Worker)
+    wk.world = w_mock
+    wk.restore_bgs = False
+    wk._t0 = 1000
+    wk.proc = _FakeProc()  # type: ignore[assignment]
+    wk._read_exact = lambda n: struct.pack("<I5i", 0, 0, 0, 0, 0, 0)  # type: ignore[method-assign]
+
+    for st_id, exp_pmf, exp_sb, exp_vh in ((0, 0x0, 0x0, 60), (1, 0x2, 0x4, 40), (2, 0x1, 0x8, 11)):
+        wk.proc.stdin.buf.clear()
+        wk.init_state((10.0, 20.0, 30.0), yaw=45.0, pitch=0.0, stance=st_id)
+        ps_out = bytes(wk.proc.stdin.buf[-nm.PS_COPY:])
+        got_pmf = struct.unpack_from("<I", ps_out, 0x0C)[0]
+        got_sb = struct.unpack_from("<I", ps_out, 0xF8)[0] & 0xC
+        got_vht = struct.unpack_from("<i", ps_out, 0x164)[0]
+        got_vhc = struct.unpack_from("<f", ps_out, 0x168)[0]
+        assert got_pmf == exp_pmf, f"stance={st_id} pm_flags={got_pmf:#x} != {exp_pmf:#x}"
+        assert got_sb == exp_sb, f"stance={st_id} stance_bits={got_sb:#x} != {exp_sb:#x}"
+        assert got_vht == exp_vh and abs(got_vhc - float(exp_vh)) < 1e-4, (
+            f"stance={st_id} viewHeight=({got_vht}, {got_vhc}) != {exp_vh}"
+        )
+
+    # 2. Live s1host crouch-under-soffit + ramp check when capture & host binaries are supplied via env or host home
+    live_note = "live skipped (no capture env)"
+    cap_dir_env = os.environ.get("BWR_SELFTEST_AFGHAN_CAP")
+    if cap_dir_env:
+        cap_dir = Path(cap_dir_env)
+        nh = Path(os.environ.get("BWR_NHOST_EXE", "")) if os.environ.get("BWR_NHOST_EXE") else None
+        s1 = Path(os.environ.get("BWR_S1HOST_EXE", "")) if os.environ.get("BWR_S1HOST_EXE") else None
+        if cap_dir.is_dir() and (cap_dir / "cap_02_move.data.bin").is_file():
+            world = build_pure_db3_world(
+                cap_dir, "cap_02_move", mapname="mp_afghan", nhost_exe=nh, glass_broken=True, unlink_clients=True
+            )
+            with PureS1Worker(world, s1host_exe=s1) as live_wk:
+                # Afghan 63.3u soffit +7.2u uphill crouch ramp: (304,1112,210.1) -> (312,1120,217.3)
+                yaw = 45.0
+                frame3 = (3,) * 16 + (2,)
+                live_wk.init_state((304.0, 1112.0, 210.225), yaw=yaw, pitch=0.0, stance=1)
+                _, st_c = live_wk.step_batch([(ms, 127, 0, 0x200, (0.0, yaw, 0.0)) for _ in range(7) for ms in frame3])
+                live_wk.init_state((304.0, 1112.0, 210.225), yaw=yaw, pitch=0.0, stance=0)
+                _, st_s = live_wk.step_batch([(ms, 127, 0, 0, (0.0, yaw, 0.0)) for _ in range(5) for ms in frame3])
+                dc = math.hypot(st_c[-1]["origin"][0] - 304.0, st_c[-1]["origin"][1] - 1112.0)
+                ds = math.hypot(st_s[-1]["origin"][0] - 304.0, st_s[-1]["origin"][1] - 1112.0)
+                assert dc >= 10.0 and st_c[-1]["origin"][2] >= 216.0 and st_c[-1]["ground_entity"] != 2047, (
+                    f"KG crouch soffit ramp failed: dist={dc:.1f} end={st_c[-1]['origin']} gnd={st_c[-1]['ground_entity']}"
+                )
+                assert ds < 4.0, f"KB stand under 63u soffit should fail: dist={ds:.1f}"
+                live_note = f"live mp_afghan 63u-soffit ramp KG PASS (crouch={dc:.1f}u z={st_c[-1]['origin'][2]:.1f} vs stand={ds:.1f}u)"
+
+    print(f"pure_db3_world selftest PASS: init_state stand/crouch(PMF_DUCKED+vh40)/prone binary OK; {live_note}")
+    return 0
+
+
+if __name__ == "__main__":
+    import argparse
+
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--selftest", action="store_true")
+    if ap.parse_args().selftest:
+        raise SystemExit(selftest())

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>BWR Map Studio v2.3</title>
+  <title>BWR Map Studio</title>
   <link rel="stylesheet" href="studio.css">
 </head>
 <body>
@@ -15,7 +15,7 @@
           <div class="brand">
             <span class="brand-icon" aria-hidden="true"></span>
             <span class="brand-title">BWR Map Studio</span>
-            <span class="brand-ver">v2.3</span>
+            <span class="brand-ver" id="brandVer">v1.0.0</span>
             <span class="brand-sep">-</span>
             <span class="brand-sub" id="activeMapTitle">No Map Selected</span>
           </div>
@@ -33,6 +33,7 @@
           <span class="tb-sep" aria-hidden="true"></span>
           <button class="btn btn-secondary" id="btnSaveMap" disabled title="Copy all 6 validated files into usermaps/<map>/botnav/">Save to Map Folder</button>
           <button class="btn btn-primary" id="btnExportZip" disabled title="Export player-ready ZIP with all 6 shipping files + INSTALL.txt">Export .zip...</button>
+          <button class="btn btn-update hidden" id="btnUpdateAvailable" title="Review available BWR Map Studio update before downloading"></button>
         </div>
       </div>
     </header>
@@ -361,10 +362,60 @@
             <button class="btn btn-sm btn-secondary" id="btnPickWork">Browse</button>
           </div>
         </div>
+        <div class="field-row settings-updates-sec">
+          <label>Updates</label>
+          <label class="inline-check">
+            <input type="checkbox" id="chkAutoUpdate" checked>
+            <span>Automatically check for updates on startup</span>
+          </label>
+          <div class="field-input-wrap">
+            <span class="field-hint" id="txtInstalledVer">Installed: BWR Map Studio v1.0.0</span>
+            <button class="btn btn-sm btn-secondary" id="btnCheckUpdatesNow">Check for Updates Now</button>
+          </div>
+          <span class="field-hint" id="hintUpdateStatus"></span>
+        </div>
       </div>
       <div class="modal-foot">
         <button class="btn btn-ghost" id="btnCancelSettings">Cancel</button>
         <button class="btn btn-primary" id="btnSaveSettings">Save Folders</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Explicit Ask-Before-Download Update Confirmation Modal -->
+  <div class="modal-backdrop hidden" id="updateModal">
+    <div class="modal-card update-modal-card">
+      <div class="modal-head">
+        <h2 id="updateModalTitle">Update Available</h2>
+        <button class="btn btn-icon" id="btnCloseUpdate">X</button>
+      </div>
+      <div class="modal-body">
+        <p id="updateLeadText"></p>
+        <div class="update-box">
+          <div class="update-url-label">GitHub Download URL:</div>
+          <a href="#" class="update-url-link" id="updateUrlLink"></a>
+          <p class="update-summary hidden" id="updateSummaryText"></p>
+        </div>
+        <div class="update-warn hidden" id="updateBakeWarn">
+          A map bake is currently running. Finish or cancel the active bake before installing an update.
+        </div>
+        <div class="update-warn hidden" id="updateLoopWarn"></div>
+        <div class="update-progress-wrap hidden" id="updateProgressWrap">
+          <div class="bake-stage-row">
+            <p class="bake-stage" id="updateProgressMsg">Downloading update...</p>
+            <span class="bake-pct" id="updateProgressPct">0%</span>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill" id="updateProgressFill" style="width: 0%"></div>
+          </div>
+          <div class="update-error hidden" id="updateErrorText"></div>
+        </div>
+      </div>
+      <div class="modal-foot update-modal-foot">
+        <button class="btn btn-ghost btn-sm" id="btnUpdateDisable">Stop Checking for Updates</button>
+        <button class="btn btn-ghost btn-sm" id="btnUpdateSkip">Skip Version</button>
+        <button class="btn btn-secondary" id="btnUpdateNotNow">Not Now</button>
+        <button class="btn btn-primary" id="btnUpdateApply">Download &amp; Install</button>
       </div>
     </div>
   </div>

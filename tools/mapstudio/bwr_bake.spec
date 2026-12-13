@@ -22,6 +22,7 @@ binaries = [
 ]
 datas = [
     (str(SPEC_DIR / "bwmapcap_spawn.gsc"), "bin"),
+    (str(SPEC_DIR / "version.json"), "mapstudio"),
 ]
 
 pathex = [
@@ -41,6 +42,7 @@ hiddenimports = [
     "shapely.strtree",
     "shapely.prepared",
     "pyzstd",
+    "updater",
     "capture",
     "map_names",
     "pure_db3_world",
@@ -58,6 +60,7 @@ hiddenimports = [
     "physics",
     "gameobjects",
     "v2_hazards",
+    "steep_walk_audit",
     "bnav",
     "bnm1",
     "btz",

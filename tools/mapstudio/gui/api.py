@@ -757,9 +757,12 @@ class StudioAPI:
         work_root: Path | None = None,
         settings_path: Path | None = None,
         initial_map: str | None = None,
+        on_shutdown_release: Any = None,
+        updater_manager: Any = None,
     ) -> None:
         self._window: Any = None
         self._win_restore_rect: tuple[int, int, int, int] | None = None
+        self._on_shutdown_release = on_shutdown_release
         self._app_root = _default_app_root()
         self._settings_path = Path(settings_path) if settings_path else (self._app_root / "settings.json")
         self._cli_plutonium_dir = Path(plutonium_dir).resolve() if plutonium_dir else None
@@ -768,6 +771,13 @@ class StudioAPI:
         self._initial_map = initial_map
 
         self._settings = self._load_settings_file()
+
+        if updater_manager is not None:
+            self._updater = updater_manager
+        else:
+            import updater as updater_mod
+
+            self._updater = updater_mod.UpdaterManager(data_dir=self._app_root)
 
         self._bake_lock = threading.RLock()
         self._shutting_down = False
@@ -1005,6 +1015,7 @@ class StudioAPI:
             pass
         return {
             "ok": True,
+            "app_version": self._updater.status().get("installed_version", "1.0.0"),
             "plutonium_dir": str(plut_dir) if plut_dir else self._settings.get("plutonium_dir", ""),
             "game_dir": str(game_dir) if game_dir else self._settings.get("game_dir", ""),
             "work_root": str(work_root),
@@ -2237,3 +2248,66 @@ class StudioAPI:
             "work_root": str(work_root),
             "freed_mb": round(freed / (1024.0 * 1024.0), 2),
         }
+
+    # ------------------------------------------------------------------
+    # Signed GitHub Releases Auto-Updater
+    # ------------------------------------------------------------------
+    def start_background_update_check(self, delay_s: float = 2.0) -> None:
+        """Start the 2 s delayed check-only background thread (zero downloads)."""
+        self._updater.start_background_check(delay_s=delay_s)
+
+    def get_update_status(self) -> dict[str, Any]:
+        return self._updater.status()
+
+    def check_for_updates(self) -> dict[str, Any]:
+        return self._updater.check_for_updates(manual=True)
+
+    def update_updater_settings(
+        self,
+        auto_check: bool | None = None,
+        skip_version: str | None = None,
+    ) -> dict[str, Any]:
+        return self._updater.update_settings(
+            auto_check=auto_check,
+            skip_version=skip_version,
+        )
+
+    def _active_bake_guard(self) -> str | None:
+        with self._bake_lock:
+            if self._bake_state.get("running"):
+                return "A map bake is currently running. Finish or cancel the active bake before installing an update."
+        return None
+
+    def _finish_update_shutdown(self) -> None:
+        if callable(self._on_shutdown_release):
+            try:
+                self._on_shutdown_release()
+            except Exception:
+                pass
+        win = self._window
+        try:
+            self.shutdown()
+        except Exception:
+            pass
+        if win is not None:
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+    def download_and_apply_update(self) -> dict[str, Any]:
+        return self._updater.download_and_apply(
+            is_busy_guard=self._active_bake_guard,
+            on_launch_success=self._finish_update_shutdown,
+        )
+
+    def open_external_url(self, url: str) -> dict[str, Any]:
+        import webbrowser
+        import updater as updater_mod
+
+        try:
+            safe = updater_mod.validate_download_url(str(url or ""))
+            webbrowser.open(safe)
+            return {"ok": True, "url": safe}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}

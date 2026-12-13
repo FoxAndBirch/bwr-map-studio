@@ -501,6 +501,28 @@ def decode_capture_hazards(cap: dict[str, Any], min_floor_z: float) -> CaptureHa
     models_a, hulls_a = _read_trig_set(me_a)
     models_b, hulls_b = _read_trig_set(me_b)
 
+    # CoD4 / ported usermaps often bind trigger_hurt entities to inline brush cmodels ("*N")
+    # instead of IW5 MapTriggers ("?N"). Read clipMap_t::cmodels (+0x90 count, +0x94 ptr, 72 B stride).
+    n_cmodels = mem.u32(CLIP_ROOT + 0x90)
+    p_cmodels = mem.u32(CLIP_ROOT + 0x94)
+    cmodel_boxes: list[tuple[float, float, float, float, float, float]] = []
+    if n_cmodels and p_cmodels and n_cmodels < 65536:
+        cm_raw = mem.read(p_cmodels, n_cmodels * 72)
+        if cm_raw:
+            for i in range(n_cmodels):
+                mx, my, mz, hx, hy, hz = struct.unpack_from("<6f", cm_raw, i * 72)
+                # IW5 cmodel bounds grow brush bounds by 1.0 u on every face (inline_fit.py).
+                cmodel_boxes.append(
+                    (
+                        float(mx),
+                        float(my),
+                        float(mz),
+                        max(0.0, float(hx) - 1.0),
+                        max(0.0, float(hy) - 1.0),
+                        max(0.0, float(hz) - 1.0),
+                    )
+                )
+
     hurt_aabbs: list[dict[str, Any]] = []
     hurt_hulls: list[dict[str, Any]] = []
     for ent in _parse_entity_string(ent_str):
@@ -519,18 +541,29 @@ def decode_capture_hazards(cap: dict[str, Any], min_floor_z: float) -> CaptureHa
         if cls == "trigger_hurt" and dmg <= 0:
             continue
         mdl = ent.get("model", "")
-        if not mdl.startswith("?"):
-            continue
-        try:
-            idx = int(mdl[1:])
-        except ValueError:
-            continue
-        if idx < len(models_a):
-            fh, hc = models_a[idx]
-            hlist = hulls_a[fh : fh + hc]
-        elif idx - len(models_a) < len(models_b):
-            fh, hc = models_b[idx - len(models_a)]
-            hlist = hulls_b[fh : fh + hc]
+        if mdl.startswith("?"):
+            try:
+                idx = int(mdl[1:])
+            except ValueError:
+                continue
+            if idx < len(models_a):
+                fh, hc = models_a[idx]
+                hlist = hulls_a[fh : fh + hc]
+            elif idx - len(models_a) < len(models_b):
+                fh, hc = models_b[idx - len(models_a)]
+                hlist = hulls_b[fh : fh + hc]
+            else:
+                continue
+        elif mdl.startswith("*"):
+            try:
+                idx = int(mdl[1:])
+            except ValueError:
+                continue
+            if 0 < idx < len(cmodel_boxes):
+                mx, my, mz, hx, hy, hz = cmodel_boxes[idx]
+                hlist = [(mx, my, mz, hx, hy, hz, ())]
+            else:
+                continue
         else:
             continue
         if not hlist:
@@ -557,6 +590,9 @@ def decode_capture_hazards(cap: dict[str, Any], min_floor_z: float) -> CaptureHa
         # Emit each convex trigger hull individually (never union a hollow out-of-bounds ring
         # into one giant enclosing AABB that swallows the entire playable map, e.g. mp_afghan).
         for mx, my, mz, hx, hy, hz, hslabs in hlist:
+            if is_rotated and mdl.startswith("*"):
+                r_xy = math.hypot(hx, hy)
+                hx, hy = r_xy, r_xy
             mn = [orig[0] + mx - hx, orig[1] + my - hy, orig[2] + mz - hz]
             mxp = [orig[0] + mx + hx, orig[1] + my + hy, orig[2] + mz + hz]
             hurt_aabbs.append({"mins": mn, "maxs": mxp, "flags_dmg": flags_dmg})
@@ -656,7 +692,24 @@ def selftest() -> int:
     assert ev_cap.is_safe_point((450.0, 1464.0, 21.0)), "KG: binary-decoded diagonal slab keeps safe corner"
     assert not ev_cap.is_safe_point((250.0, 1664.0, 21.0)), "KB: binary-decoded diagonal slab blocks wire center"
 
-    print("surface_decode selftest PASS: Estate diagonal slab KG/KB, vertical slab margin, strict AABB, binary MapTriggers decode OK")
+    # 5. Synthetic CaptureMemory binary round-trip of CoD4 inline cmodel ("*1") trigger_hurt
+    buf2 = bytearray(0x400)
+    ent2 = b'{\n"classname" "trigger_hurt"\n"origin" "100 200 -40"\n"model" "*1"\n"dmg" "10000"\n}\n\x00'
+    cm_off = 0x100
+    buf2[ent_off : ent_off + len(ent2)] = ent2
+    # cmodel[1]: mid=(0,0,0), half=(51,51,33) -> minus 1u pad = (50,50,32), world z=[-72,-8]
+    struct.pack_into("<6f", buf2, cm_off + 72, 0.0, 0.0, 0.0, 51.0, 51.0, 33.0)
+    struct.pack_into("<9I", buf2, me_off, 0, z_base + ent_off, len(ent2), 0, 0, 0, 0, 0, 0)
+    data2 = bytearray(data_len)
+    struct.pack_into("<I", data2, (CLIP_ROOT + 0x90) - DATA_VA, 2)
+    struct.pack_into("<I", data2, (CLIP_ROOT + 0x94) - DATA_VA, z_base + cm_off)
+    struct.pack_into("<I", data2, (CLIP_ROOT + 0x98) - DATA_VA, z_base + me_off)
+    ev_cm = decode_capture_hazards({"data": bytes(data2), "zones": {"records": [{"va": z_base, "bytes": bytes(buf2)}]}}, min_floor_z=-500.0)
+    assert len(ev_cm.hurt_aabbs) == 1 and ev_cm.hurt_aabbs[0]["mins"] == [50.0, 150.0, -72.0] and ev_cm.hurt_aabbs[0]["maxs"] == [150.0, 250.0, -8.0]
+    assert not ev_cm.is_safe_point((100.0, 200.0, -40.0)), "KB: *1 cmodel trigger_hurt center must be rejected"
+    assert ev_cm.is_safe_point((100.0, 200.0, -8.0)), "KG: standing on exact top face of *1 cmodel trigger_hurt clears"
+
+    print("surface_decode selftest PASS: Estate diagonal slab KG/KB, vertical slab margin, strict AABB, binary MapTriggers + *N cmodel decode OK")
     return 0
 
 

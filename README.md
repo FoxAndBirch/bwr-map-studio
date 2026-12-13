@@ -2,30 +2,29 @@
 
 **Turn any custom or ported Call of Duty: Modern Warfare 3 (Plutonium IW5) map into a bot-ready map for [Bot Warfare Reborn](https://github.com/FoxAndBirch/bot-warfare-reborn) v1.0+ in 1.5 to 3 minutes.**
 
-BWR Map Studio ships with both a visual **Desktop Studio GUI** (`BWR-MapStudio.exe`) and a scriptable **Mapper CLI** (`bwr-bake.exe`). Point it at any installed map under `usermaps/<mapname>/` and it automatically captures map geometry in an isolated local sandbox, bakes all 6 bot navigation and tactical layers (3D polygon mesh, jumps/mantles/ladders, foliage sight blockers, tactical zones, low cover and window vantages, and indoor roof-shadow sky cover), and drops the finished files straight into `usermaps/<mapname>/botnav/`.
+![BWR Map Studio 3D inspector showing Afghan navmesh, tactical zones, off-mesh links, and readiness report](assets/studio-showcase.jpg)
+
+BWR Map Studio includes both a visual **Desktop Studio GUI** (`BWR-MapStudio.exe`) and a scriptable **Mapper CLI** (`bwr-bake.exe`). Point it at any installed map under `usermaps/<mapname>/` and it captures the map in a temporary isolated folder (without touching your Plutonium config or plugins), bakes all 6 bot navigation and tactical layers, cleans up its temp files automatically, and drops the finished files straight into `usermaps/<mapname>/botnav/`.
 
 ---
 
-## Safety & Zero-Touch Design
+## Quick Start (Windows)
 
-- **Never touches your Plutonium install or account:** Map capture runs inside a temporary isolated sandbox folder. Your real Plutonium `plugins/` folder, config files, and account tokens are never modified or read.
-- **Self-contained Windows app:** Zero Python, SDK, or local web-server setup required. Ships as `BWR-MapStudio-<ver>-Setup.exe`, `BWR-MapStudio-<ver>-Portable.zip`, and `SHA256SUMS.txt` verification.
-- **Automatic cleanup:** Heavy raw capture files are purged automatically when baking finishes, keeping only a compact (< 5 MB) repack cache under `%LOCALAPPDATA%\BWRMapStudio\work\<mapname>\` for sub-second offline edits.
+1. **Close MW3 / Plutonium completely** before baking.
+2. **Download & run `BWR-MapStudio-<ver>-Setup.exe`** from [GitHub Releases](https://github.com/FoxAndBirch/bwr-map-studio/releases/latest) (or extract `BWR-MapStudio-<ver>-Portable.zip` and run `BWR-MapStudio.exe`).
+   - *Windows SmartScreen note:* Because this is an unsigned open-source indie release, Windows Defender SmartScreen may show *"Windows protected your PC"* on first launch. Click **More info -> Run anyway** (optional: you can verify the download against `SHA256SUMS.txt` on the Releases page).
+3. **Open `BWR-MapStudio.exe`**, pick any installed custom map (or click **Bake All Unbaked**), and click **Save to Map Folder** when it finishes.
 
 ---
 
 ## Desktop Studio GUI (`BWR-MapStudio.exe`)
 
-Launch `BWR-MapStudio.exe` for a fast, visual map-baking workflow:
-
-- **One-Click Map Discovery, Built-In Detection & Batch Baking:** Automatically lists every installed `usermaps/mp_*` map with friendly MW2/CoD4 display names, **Built-in**, **Baked**, **Modified**, and **Unbaked** badges, spawn connectivity %, and warning counts. Shipped BWR maps are detected automatically for read-only inspection, and **Bake All Unbaked** queues every unbaked custom map sequentially with live 8-stage progress streaming, elapsed timer, visible error banners (`last_error.log`), and safe **Cancel** support.
-- **Offline WebGL2 3D & 2D Floor-Sliced Map Inspector:** Explore maps in a full offline **WebGL2 3D navmesh viewer** with extracted **Props & Viewblockers** 3D meshes and 0% idle GPU usage, or switch to the **2D Floor-Sliced Inspector** with smooth pan, cursor-centered zoom, and a **Z-Height Floor-Slice Slider** (*All Floors* toggle, quick floor buttons, and adjustable slice thickness). Toggle Navmesh Areas, Portals, Traversal Links, Tactical Zones, Vantages, Foliage OBBs, Props, Spawns, and Flood Seeds independently.
-- **Exact Hazard Filtering & Stance-Aware Baking:** Automatically filters lethal drop-offs and out-of-bounds areas using exact IW5 trigger hull and slab evaluation, seeds reachable mantle tops, validates glass-sill drops, and bakes per-cell standing/crouch headroom with strict 18-unit step-up clearance.
-- **Readiness Report with Click-to-Zoom:** Inspect spawn connectivity, area/portal/link/zone/foliage counts, and click any warning (such as an ungrounded spawn) to smoothly pan, zoom, and slice straight onto that coordinate with a highlight ping.
-- **Click-a-Link Instant Repack (~0.25 s):** Hover any jump, mantle, or ladder link to inspect its ID and height delta; click to disable or re-enable it and run a ~0.25-second offline repack with zero server launches.
-- **Custom Foliage & Blind-Spot Keywords (~2.2 s):** Add custom bush, hedge, or leaf material substrings and click **Repack Foliage** to rebuild sightline blockers offline and see the updated OBB count live.
-- **Shift+Click Extra Flood Seeds:** Hold `Shift` and click any disconnected room or platform on the map (or enter X, Y, Z coordinates) to add extra flood seed points, flagged clearly with a **Requires Floor Re-Bake** badge and 1-click **Re-Bake Map**.
-- **Save, Export & Clean:** Click **Save to Map Folder** to copy all 6 validated files straight into `usermaps/<mapname>/botnav/`, **Export .zip** to build a player-ready shareable ZIP (all 6 validated files + `INSTALL.txt`), or **Clear Cache** to reclaim temporary disk space.
+- **Automatic Map Discovery & Batch Baking:** Lists every installed `usermaps/mp_*` map with friendly MW2/CoD4 names and status badges (**Built-in**, **Baked**, **Modified**, **Unbaked**). Inspect shipped BWR maps read-only or click **Bake All Unbaked** to queue every unbaked map with live progress and cancel support.
+- **3D & 2D Floor-Sliced Map Inspector:** Explore maps in an offline **3D navmesh viewer** (with extracted map props and viewblockers) or switch to the **2D Floor-Sliced Inspector** with smooth pan, zoom, and a height slider to inspect multi-story buildings floor by floor. Toggle navmesh areas, links, zones, vantages, foliage blockers, props, spawns, and seeds independently.
+- **Readiness Report with Click-to-Zoom:** Check spawn connectivity and layer counts at a glance, and click any warning (such as an ungrounded spawn) to pan, zoom, and slice straight to that spot on the map.
+- **Instant Offline Link & Foliage Tweaks:** Click any jump, mantle, or ladder link to disable or re-enable it (`~0.25 s` offline repack), or add custom bush/hedge keywords to rebuild sightline blockers (`~2.2 s`) without relaunching the game.
+- **Extra Flood Seeds:** `Shift+Click` any disconnected room or platform (or enter coordinates) to add extra flood seeds, then re-bake in one click.
+- **Save, Share & Clean:** Click **Save to Map Folder** to write all 6 validated files straight into `usermaps/<mapname>/botnav/`, **Export .zip** to build a shareable ZIP with install instructions, or **Clear Cache** to reclaim temporary disk space.
 
 ---
 
@@ -35,7 +34,7 @@ Launch `BWR-MapStudio.exe` for a fast, visual map-baking workflow:
 - Call of Duty: Modern Warfare 3 (PC) with Plutonium IW5 installed
 - **Bot Warfare Reborn v1.0+** to play baked maps with bots
 - **MW3 / Plutonium fully closed** before starting a map capture/bake
-- At least **5 GB of free disk space** during capture (auto-freed once baking finishes)
+- At least **5 GB of free disk space** during capture (auto-freed once baking finishes; keeps a `< 5 MB` cache under `%LOCALAPPDATA%\BWRMapStudio\work\<mapname>\` for fast offline tweaks)
 
 ---
 
@@ -100,7 +99,7 @@ Use **Export .zip** in `BWR-MapStudio.exe` (or bundle the `botnav/` folder insid
 
 - **"Close MW3 / Plutonium before baking":** BWR Map Studio refuses to start a capture while IW5 is running so it never conflicts with your game. Close MW3 completely and try again.
 - **Disk space error:** Capture requires at least **5 GB of free disk space**. Free up space or click **Clear Cache** (or run `bwr-bake.exe clean`).
-- **Windows SmartScreen or 3rd-party antivirus alert:** Because this is an unsigned open-source indie release, Windows SmartScreen or strict third-party antivirus suites may flag the installer or bundled native helpers. Verify your download against `SHA256SUMS.txt` first; if an antivirus blocks or quarantines a file, add a folder exclusion for your BWR Map Studio folder.
+- **Windows SmartScreen or 3rd-party antivirus alert:** Because this is an unsigned open-source indie release, Windows SmartScreen or strict third-party antivirus suites may flag the installer or bundled native helpers. If an antivirus blocks or quarantines a file, add a folder exclusion for your BWR Map Studio folder (optional: verify your download against `SHA256SUMS.txt` first).
 - **Custom map not listed:** Make sure your map lives in `storage/iw5/usermaps/mp_<name>/mp_<name>.ff` (map names must start with `mp_`) or click **Folders** in the GUI to point at your Plutonium and MW3 directories.
 
 ---

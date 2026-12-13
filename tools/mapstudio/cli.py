@@ -477,6 +477,32 @@ def cmd_clean(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_check_update(args: argparse.Namespace) -> int:
+    """Explicit opt-in CLI update check (zero network calls during normal bakes)."""
+    import updater as updater_mod
+
+    mgr = updater_mod.UpdaterManager(prefer_cli=True)
+    st = mgr.check_for_updates(manual=True)
+    if args.json:
+        print(json.dumps(st, indent=2))
+    else:
+        inst = st.get("installed_version", "?")
+        if st.get("error"):
+            print(f"Update check failed (installed v{inst}): {st['error']}", file=sys.stderr)
+            return 1
+        if st.get("available"):
+            ver = st.get("latest_version", "")
+            sz_mb = float(st.get("size_bytes") or 0) / (1024.0 * 1024.0)
+            print(f"Update available: BWR Map Studio v{ver} (installed v{inst}, {sz_mb:.1f} MB)")
+            if st.get("summary"):
+                print(f"  Summary : {st['summary']}")
+            print(f"  Download: {st.get('download_url') or st.get('release_url')}")
+            print(f"  Release : {st.get('release_url')}")
+        else:
+            print(f"BWR Map Studio CLI is up to date (v{inst}).")
+    return 1 if st.get("error") else 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="bwr-bake", description="BWR Map Studio Mapper CLI")
     ap.add_argument("--plutonium-dir", type=Path, default=None, help="Override Plutonium root folder")
@@ -484,8 +510,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--work-root", type=Path, default=None, help="Override work/cache directory")
     ap.add_argument("--bin-dir", type=Path, default=None, help="Override bundled host binaries directory")
     ap.add_argument("--json", action="store_true", help="Emit JSON output")
+    ap.add_argument("--check-update", action="store_true", help="Check GitHub Releases for a newer signed BWR Map Studio release")
 
-    sub = ap.add_subparsers(dest="command", required=True)
+    sub = ap.add_subparsers(dest="command", required=False)
 
     sub.add_parser("list", help="List installed usermaps/mp_* with baked/unbaked status")
 
@@ -522,6 +549,11 @@ def main(argv: list[str] | None = None) -> int:
     ap = build_parser()
     args = ap.parse_args(argv)
     try:
+        if args.check_update:
+            return cmd_check_update(args)
+        if not args.command:
+            ap.error("the following arguments are required: command")
+            return 2
         if args.command == "list":
             return cmd_list(args)
         if args.command == "bake":

@@ -276,6 +276,7 @@ class _Crossings:
         self.LineString, self.Point = LineString, Point
         self.ca, self.X, self.Y = ca, X, Y
         self.Z, self.cell = B["z"], float(B["cell"])
+        self.to, self.code = B["to"], B["code"]
         self.strict18 = bool(strict18)
         self.at = collections.defaultdict(list)
         for k in np.nonzero(np.asarray(ca) >= 0)[0]:
@@ -331,8 +332,13 @@ class _Crossings:
                                     return True
         return False
 
-    def _pair_step_ok(self, a, b, px, py, max_up=18.0):
-        """True if areas a and b have an 8-adjacent cell pair within 1.5*cell of (px, py) with z[kb] - z[ka] <= max_up."""
+    def _pair_step_ok(self, a, b, px, py, max_up=18.0, require_walked=False):
+        """True if areas a and b have an 8-adjacent cell pair within 1.5*cell of (px, py) with z[kb] - z[ka] <= max_up.
+
+        When require_walked=True (forbid_joins / strict_forbid_twoway), additionally requires an actual
+        surviving directed WALKED join (ka -> kb) in B['to']/B['code'] so two-way promotion never
+        resurrects a forbidden uphill rock/step edge.
+        """
         inv_c = 1.0 / self.cell
         kx, ky = int(round(px * inv_c)), int(round(py * inv_c))
         r2 = (1.5 * self.cell) ** 2
@@ -346,13 +352,23 @@ class _Crossings:
                         continue
                     if (float(self.X[k]) - px) ** 2 + (float(self.Y[k]) - py) ** 2 <= r2:
                         if ar == a:
-                            a_list.append((gx, gy, float(self.Z[k])))
+                            a_list.append((k, gx, gy, float(self.Z[k])))
                         else:
-                            b_list.append((gx, gy, float(self.Z[k])))
+                            b_list.append((k, gx, gy, float(self.Z[k])))
         if not a_list or not b_list:
             return False
-        for ixa, iya, za in a_list:
-            for ixb, iyb, zb in b_list:
+        if require_walked:
+            b_ids = {kb for kb, _, _, _ in b_list}
+            for ka, _, _, za in a_list:
+                for d in range(8):
+                    if int(self.code[ka, d]) != WALKED:
+                        continue
+                    kb = int(self.to[ka, d])
+                    if kb in b_ids and float(self.Z[kb]) - za <= max_up:
+                        return True
+            return False
+        for _ka, ixa, iya, za in a_list:
+            for _kb, ixb, iyb, zb in b_list:
                 if abs(ixa - ixb) <= 1 and abs(iya - iyb) <= 1 and zb - za <= max_up:
                     return True
         return False
@@ -722,7 +738,7 @@ def _wallfit_set(on):
 def build(nav, links_json=None, asset_sha=b"\0" * 32, builder="rect", dev_cap=None, version=VERSION, mask=None,
           nostand=None, typed=None, modes=None, stance=None, exact_edges=None, exact_mode="A", wallfit=None,
           mid_why=None, v1=False, anchors=None, corners=None, riser_dz=None, drop_half=None, cliff_dz=None,
-          clear_cells=None, strict18=False, forbid_joins=None):
+          clear_cells=None, strict18=False, forbid_joins=None, strict_forbid_twoway=False):
     """dev_cap (nav 11-09, area-flatness-split): the builders split areas at polyareas.flat_parts borders, and the bake
     id names the cap; None builds exactly the file it always did. version (nav 11-10): 2 as before; 3 adds the no-area
     sentinel (every cell with no walked join out, and the named support mask's cells, keep their place in the cells table
@@ -1043,11 +1059,20 @@ def build(nav, links_json=None, asset_sha=b"\0" * 32, builder="rect", dev_cap=No
         # inside one both-ways outline and no slit parts them (nav 11-09). Across a slit, or meeting at a point, it keeps
         # its one-way flag: a one-way step inside the component. Counted 11-09 on Rust's and Highrise's final floors, both
         # builders: 1 such pair in 8 files, against 33-135 slit and 6-38 point pairs a file.
+        require_walked_twoway = bool(forbid_set) or bool(strict_forbid_twoway)
         for (a, b), pts in list(joins.items()):
             if (b, a) in joins or crossings.area_comp[a] != crossings.area_comp[b]:
                 continue
             if crossings.polys[a].boundary.intersection(crossings.polys[b].boundary).length > 0.5:
-                if strict18 and not any(crossings._pair_step_ok(b, a, px, py, 18.0) for px, py, _pz in pts):
+                if strict18 and not any(
+                    crossings._pair_step_ok(b, a, px, py, 18.0, require_walked=require_walked_twoway)
+                    for px, py, _pz in pts
+                ):
+                    continue
+                if (not strict18) and require_walked_twoway and not any(
+                    crossings._pair_step_ok(b, a, px, py, STEP, require_walked=True)
+                    for px, py, _pz in pts
+                ):
                     continue
                 joins[(b, a)] = list(pts)
                 cross_dir[(b, a)] = -cross_dir[(a, b)]
@@ -2757,7 +2782,40 @@ def selftest_strict18():
         ca2_arr = np.array([-1 if v == NO_AREA else v for v in ca2], dtype=np.int64)
         assert impossible_portals(portals2, ca2_arr, F_p2["ix"] * 8.0, F_p2["iy"] * 8.0, F_p2["z"], cell=8.0, step=18.0) == []
 
-        print("areafile selftest_strict18 PASS (STEP=32 legacy intact, internal ridge split, +17/-17 chain rejected, 35u drop kept, one-way promo gated, mask roundtrip OK)")
+        # 4. Forbidden uphill <=18u join must NOT be resurrected by two-way promotion (downhill stays one-way)!
+        cells_f = [
+            (0, 0, 12.0), (1, 0, 12.0), (0, 1, 12.0), (1, 1, 12.0),  # upper rock ledge (z=12)
+            (2, 0, 0.0),  (3, 0, 0.0),  (2, 1, 0.0),  (3, 1, 0.0),   # lower floor (z=0; dz=+12u <= 18u!)
+            (1, 2, 6.0),  (2, 2, 6.0),                               # 2-way walk-around ramp joining both in 1 component!
+        ]
+        at_f = {(ix, iy): k for k, (ix, iy, _z) in enumerate(cells_f)}
+        nav_fb = tp / "forbid_promo.nav"
+        _write_synthetic_nav(nav_fb, cells_f)
+        forbid_up = [
+            [at_f[(2, 0)], at_f[(1, 0)]],
+            [at_f[(2, 0)], at_f[(1, 1)]],
+            [at_f[(2, 1)], at_f[(1, 0)]],
+            [at_f[(2, 1)], at_f[(1, 1)]],
+        ]
+        bna_fb = build(str(nav_fb), None, builder="shared", version=3, v1=True, strict18=True, forbid_joins=forbid_up)
+        h_fb = HEADER.unpack_from(bna_fb, 0)
+        n_ar3, n_vt3, n_po3, n_lk3, n_mb3, n_cl3 = h_fb[7:13]
+        off3 = HEADER.size + 4
+        po_off3 = off3 + n_ar3 * AREA.size + n_vt3 * VERT.size
+        cl_off3 = po_off3 + n_po3 * PORTAL.size + n_lk3 * LINK.size + n_mb3 * MEMBER.size
+        ca3 = [CELL.unpack_from(bna_fb, cl_off3 + c * CELL.size)[3] for c in range(n_cl3)]
+        po3 = [PORTAL.unpack_from(bna_fb, po_off3 + i * PORTAL.size) for i in range(n_po3)]
+        a_hi = ca3[at_f[(1, 0)]]
+        a_lo = ca3[at_f[(2, 0)]]
+        assert a_hi != a_lo, "forbidden uphill seam must split upper & lower rock areas"
+        assert any(p[0] == a_hi and p[1] == a_lo and p[8] == 1 for p in po3), (
+            f"downhill (upper->lower) must stay one-way portal: {[(p[0],p[1],p[8]) for p in po3]}"
+        )
+        assert not any(p[0] == a_lo and p[1] == a_hi for p in po3), (
+            f"forbidden uphill (lower->upper) must NOT be resurrected by two-way promotion: {[(p[0],p[1],p[8]) for p in po3]}"
+        )
+
+        print("areafile selftest_strict18 PASS (STEP=32 legacy intact, internal ridge split, +17/-17 chain rejected, 35u drop kept, one-way promo gated + forbid_joins no-resurrection, mask roundtrip OK)")
 
 
 if __name__ == "__main__":

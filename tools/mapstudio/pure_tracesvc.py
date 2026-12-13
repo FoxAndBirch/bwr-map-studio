@@ -376,8 +376,20 @@ def vis_rays(w, start, end, sight_mask=SIGHT_MASK, bullet_mask=BULLET_FOLIAGE_MA
     st_s, sight_hit = sight_trace(w, a, b, mask=sight_mask, ignore1=ignore, ignore2=ignore,
                                   batch=batch, workers=workers, check=check)
     if (st_s != 0).any():
-        bad = int(np.flatnonzero(st_s != 0)[0])
-        raise RuntimeError(f"vis_rays SightTrace stopped on {int((st_s != 0).sum())}/{n} rays (first {bad}: {st_s[bad]})")
+        bad_idx = np.flatnonzero(st_s != 0)
+        # Retry rare grazing SightTrace faults with +0.5 u Z-nudge; fail closed on systemic faults (>1% and >32 rays).
+        if len(bad_idx) <= max(32, n // 100):
+            a_n = a[bad_idx].copy()
+            b_n = b[bad_idx].copy()
+            a_n[:, 2] += np.float32(0.5)
+            b_n[:, 2] += np.float32(0.5)
+            st_r, hit_r = sight_trace(w, a_n, b_n, mask=sight_mask, ignore1=ignore, ignore2=ignore,
+                                      batch=batch, workers=1, check=check)
+            st_s[bad_idx] = 0
+            sight_hit[bad_idx] = np.where(st_r == 0, hit_r, np.int32(1))
+        else:
+            bad = int(bad_idx[0])
+            raise RuntimeError(f"vis_rays SightTrace stopped on {len(bad_idx)}/{n} rays (first {bad}: {st_s[bad]})")
 
     idx = np.flatnonzero(sight_hit == 0)
     if len(idx) == 0:
@@ -476,3 +488,63 @@ def vis_rays(w, start, end, sight_mask=SIGHT_MASK, bullet_mask=BULLET_FOLIAGE_MA
     raw44[idx] = cur_raw
     skipped_out[idx] = skipped
     return dict(status=status, quality=quality, sight_hit=sight_hit, raw44=raw44, skipped_contents=skipped_out)
+
+
+def _selftest() -> int:
+    """Offline KG/KB test for vis_rays grazing SightTrace +0.5 u Z-nudge retry & fail-closed guard."""
+    orig_st = sight_trace
+    orig_bt = bullet_trace
+    try:
+        # KG: 2/100 rays fault at z=0.0, recover clear at z=+0.5; 1 stays faulted -> conservative blocked (hit=1)
+        def _mock_st_kg(_w, a_in, _b_in, **_kw):
+            n = len(a_in)
+            st = np.zeros(n, "<u4")
+            hit = np.zeros(n, "<i4")
+            for i in range(n):
+                if abs(float(a_in[i, 0]) - 10.0) < 0.1 and float(a_in[i, 2]) < 0.25:
+                    st[i] = 1
+                elif abs(float(a_in[i, 0]) - 20.0) < 0.1:
+                    st[i] = 1  # stays faulted even after +0.5 u nudge -> must clamp to hit=1 (blocked)
+            return st, hit
+
+        def _mock_bt_clear(_w, a_in, _b_in, **_kw):
+            n = len(a_in)
+            raw = np.zeros((n, 44), np.uint8)
+            raw[:, 0:4] = np.array([1.0], dtype="<f4").view(np.uint8)
+            return np.zeros(n, "<u4"), raw
+
+        globals()["sight_trace"] = _mock_st_kg
+        globals()["bullet_trace"] = _mock_bt_clear
+        a = np.zeros((100, 3), dtype=np.float32)
+        b = np.ones((100, 3), dtype=np.float32) * 100.0
+        a[5, 0] = 10.0
+        a[7, 0] = 20.0
+        res = vis_rays(object(), a, b)
+        assert int(res["quality"][5]) == 2, f"expected nudged ray 5 clear (q=2), got {res['quality'][5]}"
+        assert int(res["quality"][7]) == 0 and int(res["sight_hit"][7]) == 1, "persistent fault ray 7 must stay blocked"
+        assert int((res["quality"] == 2).sum()) == 99
+
+        # KB: systemic fault (>32 rays AND >1%) MUST still raise RuntimeError fail-closed
+        def _mock_st_kb(_w, a_in, _b_in, **_kw):
+            n = len(a_in)
+            st = np.zeros(n, "<u4")
+            st[:40] = 1
+            return st, np.zeros(n, "<i4")
+
+        globals()["sight_trace"] = _mock_st_kb
+        raised = False
+        try:
+            vis_rays(object(), a, b)
+        except RuntimeError:
+            raised = True
+        assert raised, "KB failed: systemic SightTrace faults (>32/100) must raise RuntimeError"
+    finally:
+        globals()["sight_trace"] = orig_st
+        globals()["bullet_trace"] = orig_bt
+    print("pure_tracesvc selftest PASS: grazing +0.5u Z-nudge KG (recovered=clear, persistent=blocked) + systemic fail-closed KB")
+    return 0
+
+
+if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        raise SystemExit(_selftest())

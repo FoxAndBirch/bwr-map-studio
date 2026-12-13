@@ -11,6 +11,53 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
+from typing import Any
+
+SINGLE_INSTANCE_MUTEX = "Local\\BWRMapStudio.SingleInstance"
+
+
+def acquire_single_instance(name: str = SINGLE_INSTANCE_MUTEX) -> int | None:
+    """Acquire a Windows named mutex; return handle or None if already running."""
+    if sys.platform != "win32":
+        return 1
+    try:
+        import ctypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.restype = ctypes.c_void_p
+        k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+        handle = k32.CreateMutexW(None, False, name)
+        if not handle:
+            return None
+        if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+            k32.CloseHandle(ctypes.c_void_p(handle))
+            return None
+        return int(handle)
+    except Exception:
+        return 1
+
+
+def release_single_instance(handle: int | None) -> None:
+    if sys.platform != "win32" or not handle or handle == 1:
+        return
+    try:
+        import ctypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CloseHandle(ctypes.c_void_p(int(handle)))
+    except Exception:
+        pass
+
+
+def _show_info_box(title: str, message: str) -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.user32.MessageBoxW(None, str(message), str(title), 0x40)
+    except Exception:
+        pass
 
 GUI_DIR = Path(__file__).resolve().parent
 MAPSTUDIO_DIR = GUI_DIR.parent
@@ -76,6 +123,21 @@ def main(argv: list[str] | None = None) -> int:
     import webview
     from api import StudioAPI
 
+    frozen = bool(getattr(sys, "frozen", False))
+    mutex: int | None = None
+    if frozen:
+        mutex = acquire_single_instance()
+        if mutex is None:
+            _show_info_box("BWR Map Studio", "BWR Map Studio is already running.")
+            return 0
+
+    def _release_mutex_once() -> None:
+        nonlocal mutex
+        if mutex is not None:
+            h = mutex
+            mutex = None
+            release_single_instance(h)
+
     index_path = _resolve_index_html()
     icon_path = _resolve_icon_ico()
     api = StudioAPI(
@@ -83,6 +145,7 @@ def main(argv: list[str] | None = None) -> int:
         game_dir=args.game_dir,
         work_root=args.work_root,
         initial_map=args.initial_map,
+        on_shutdown_release=_release_mutex_once,
     )
 
     window = webview.create_window(
@@ -97,6 +160,7 @@ def main(argv: list[str] | None = None) -> int:
         background_color="#c0c0c0",
     )
     api.attach_window(window)
+    api.start_background_update_check(delay_s=2.0)
 
     def _on_closing() -> None:
         try:
@@ -113,7 +177,7 @@ def main(argv: list[str] | None = None) -> int:
     window.events.closing += _on_closing
     window.events.closed += _on_closed
     try:
-        start_kw: dict[str, object] = {"debug": bool(args.debug)}
+        start_kw: dict[str, Any] = {"debug": bool(args.debug)}
         if icon_path is not None:
             start_kw["icon"] = str(icon_path)
         webview.start(**start_kw)  # type: ignore[arg-type]
@@ -122,6 +186,7 @@ def main(argv: list[str] | None = None) -> int:
             api.shutdown()
         except Exception:
             pass
+        _release_mutex_once()
     return 0
 
 

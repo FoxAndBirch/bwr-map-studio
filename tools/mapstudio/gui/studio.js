@@ -2599,6 +2599,10 @@
       return;
     }
     const [st, lm] = await Promise.all([a.get_settings(), a.list_maps()]);
+    if (st && st.app_version && els.brandVer) {
+      els.brandVer.textContent = "v" + String(st.app_version).replace(/^[vV]/, "");
+      document.title = "BWR Map Studio " + els.brandVer.textContent;
+    }
     if (st && st.ok) {
       state.settings = st;
       renderSettingsBadges();
@@ -3503,6 +3507,15 @@
       els.setWorkRoot.value = s.work_root || "";
       els.hintPlutDir.textContent = s.plutonium_ok ? "Detected OK" : (s.plutonium_error || "");
       els.hintGameDir.textContent = s.game_ok ? "Detected OK" : (s.game_error || "");
+      refreshUpdateStatus().then(function (u) {
+        if (u) {
+          els.chkAutoUpdate.checked = Boolean(u.auto_check);
+          els.txtInstalledVer.textContent = "Installed: BWR Map Studio v" + (u.installed_version || "1.0.0") + " (" + (u.install_mode || "source") + ")";
+          els.hintUpdateStatus.textContent = u.available
+            ? ("Update v" + u.latest_version + " available")
+            : (u.state === "up_to_date" ? "Up to date" : (u.error || ""));
+        }
+      });
       els.settingsModal.classList.remove("hidden");
     });
 
@@ -3511,6 +3524,135 @@
     }
     els.btnCloseSettings.addEventListener("click", closeSettings);
     els.btnCancelSettings.addEventListener("click", closeSettings);
+
+    els.chkAutoUpdate.addEventListener("change", async function () {
+      const a = api();
+      if (!a || !a.update_updater_settings) { return; }
+      const u = await a.update_updater_settings(Boolean(els.chkAutoUpdate.checked), null);
+      paintUpdateStatus(u);
+      showToast(els.chkAutoUpdate.checked ? "Automatic update checks enabled." : "Automatic update checks turned off.", "info");
+    });
+
+    els.btnCheckUpdatesNow.addEventListener("click", async function () {
+      const a = api();
+      if (!a || !a.check_for_updates) { return; }
+      els.btnCheckUpdatesNow.disabled = true;
+      els.hintUpdateStatus.textContent = "Checking GitHub Releases...";
+      try {
+        const u = await a.check_for_updates();
+        paintUpdateStatus(u);
+        if (u && u.available) {
+          els.hintUpdateStatus.textContent = "Update v" + u.latest_version + " available";
+          closeSettings();
+          openUpdateModal(u);
+        } else if (u && u.error) {
+          els.hintUpdateStatus.textContent = u.error;
+        } else {
+          els.hintUpdateStatus.textContent = "You are on the latest version (v" + ((u && u.installed_version) || "1.0.0") + ").";
+        }
+      } finally {
+        els.btnCheckUpdatesNow.disabled = false;
+      }
+    });
+
+    // Update confirmation modal bindings
+    let updatePollId = null;
+    function stopUpdatePoll() {
+      if (updatePollId !== null) {
+        clearInterval(updatePollId);
+        updatePollId = null;
+      }
+    }
+    function closeUpdateModal() {
+      stopUpdatePoll();
+      els.updateModal.classList.add("hidden");
+    }
+    els.btnCloseUpdate.addEventListener("click", closeUpdateModal);
+    els.btnUpdateNotNow.addEventListener("click", closeUpdateModal);
+
+    els.btnUpdateAvailable.addEventListener("click", async function () {
+      const u = await refreshUpdateStatus();
+      if (u && u.available) {
+        openUpdateModal(u);
+      }
+    });
+
+    els.updateUrlLink.addEventListener("click", function (ev) {
+      ev.preventDefault();
+      const url = els.updateUrlLink.textContent || "";
+      const a = api();
+      if (url && a && a.open_external_url) {
+        a.open_external_url(url);
+      }
+    });
+
+    els.btnUpdateSkip.addEventListener("click", async function () {
+      const a = api();
+      const ver = (state.update && state.update.latest_version) || "";
+      if (a && a.update_updater_settings) {
+        const u = await a.update_updater_settings(null, ver);
+        paintUpdateStatus(u);
+      }
+      closeUpdateModal();
+      if (ver) {
+        showToast("Skipped update v" + ver + ".", "info");
+      }
+    });
+
+    els.btnUpdateDisable.addEventListener("click", async function () {
+      const a = api();
+      if (a && a.update_updater_settings) {
+        const u = await a.update_updater_settings(false, null);
+        paintUpdateStatus(u);
+      }
+      closeUpdateModal();
+      showToast("Automatic update checks turned off. You can re-enable them in Folders/Settings.", "info");
+    });
+
+    els.btnUpdateApply.addEventListener("click", async function () {
+      const a = api();
+      if (!a || !a.download_and_apply_update) { return; }
+      if (state.baking) {
+        els.updateBakeWarn.classList.remove("hidden");
+        showToast("Finish or cancel the active bake before installing an update.", "err");
+        return;
+      }
+      paintUpdateModal(Object.assign({}, state.update || {}, {
+        state: "downloading", busy: true, percent: 0, error: "",
+      }));
+      stopUpdatePoll();
+      updatePollId = setInterval(async function () {
+        try {
+          const cur = await a.get_update_status();
+          paintUpdateStatus(cur);
+          if (!els.updateModal.classList.contains("hidden")) {
+            paintUpdateModal(cur);
+          }
+        } catch (_err) {
+          // ignore transient poll errors while exiting
+        }
+      }, 250);
+      try {
+        const res = await a.download_and_apply_update();
+        stopUpdatePoll();
+        const st = (res && res.status) ? res.status : await refreshUpdateStatus();
+        if (st) {
+          paintUpdateStatus(st);
+          paintUpdateModal(st);
+        }
+        if (res && !res.ok && res.error) {
+          els.updateProgressWrap.classList.remove("hidden");
+          els.updateErrorText.textContent = res.error;
+          els.updateErrorText.classList.remove("hidden");
+          showToast(res.error, "err");
+        } else if (res && res.portable) {
+          showToast("Verified portable ZIP saved to Downloads.", "ok");
+        }
+      } catch (err) {
+        stopUpdatePoll();
+        showToast("Update failed: " + String(err), "err");
+      }
+    });
 
     els.btnPickPlut.addEventListener("click", async function () {
       const r = await api().pick_folder("plutonium_dir");
@@ -3538,11 +3680,113 @@
     });
   }
 
+  function formatUpdateMB(bytes) {
+    const n = Number(bytes || 0);
+    if (!isFinite(n) || n <= 0) { return ""; }
+    if (n >= 1024 * 1024) { return (n / (1024 * 1024)).toFixed(1) + " MB"; }
+    return Math.max(1, Math.round(n / 1024)) + " KB";
+  }
+
+  function paintUpdateStatus(u) {
+    state.update = u || null;
+    if (u && u.installed_version && els.brandVer) {
+      els.brandVer.textContent = "v" + String(u.installed_version).replace(/^[vV]/, "");
+      document.title = "BWR Map Studio " + els.brandVer.textContent;
+    }
+    if (!els.btnUpdateAvailable) { return; }
+    if (u && u.available && u.latest_version) {
+      els.btnUpdateAvailable.textContent = "Update v" + u.latest_version + " available";
+      els.btnUpdateAvailable.classList.remove("hidden");
+    } else {
+      els.btnUpdateAvailable.classList.add("hidden");
+    }
+  }
+
+  async function refreshUpdateStatus() {
+    const a = api();
+    if (!a || !a.get_update_status) { return null; }
+    try {
+      const u = await a.get_update_status();
+      paintUpdateStatus(u);
+      return u;
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  function paintUpdateModal(u) {
+    if (!u) { return; }
+    const ver = u.latest_version || "";
+    const sz = formatUpdateMB(u.size_bytes);
+    const verb = u.install_mode === "portable" ? "download the portable ZIP for" : "download and install";
+    els.updateModalTitle.textContent = ver ? ("Update v" + ver + " Available") : "Update Available";
+    els.updateLeadText.textContent =
+      "Do you want to " + verb + " BWR Map Studio v" + ver
+      + (sz ? (" (" + sz + ")") : "") + " from GitHub?";
+    els.updateUrlLink.textContent = u.download_url || u.release_url || "";
+
+    if (u.summary) {
+      els.updateSummaryText.textContent = u.summary;
+      els.updateSummaryText.classList.remove("hidden");
+    } else {
+      els.updateSummaryText.classList.add("hidden");
+    }
+
+    els.updateBakeWarn.classList.toggle("hidden", !state.baking);
+    if (u.loop_warning) {
+      els.updateLoopWarn.textContent = u.loop_warning;
+      els.updateLoopWarn.classList.remove("hidden");
+    } else {
+      els.updateLoopWarn.classList.add("hidden");
+    }
+
+    const busy = Boolean(u.busy || u.state === "downloading" || u.state === "launching");
+    els.btnUpdateApply.disabled = busy || Boolean(state.baking) || u.state === "portable_ready";
+    els.btnUpdateSkip.disabled = busy;
+    els.btnUpdateDisable.disabled = busy;
+    els.btnUpdateNotNow.disabled = u.state === "launching";
+
+    if (u.state === "downloading") {
+      els.updateProgressWrap.classList.remove("hidden");
+      els.updateProgressMsg.textContent = "Downloading " + (u.filename || "update") + "...";
+      els.updateProgressPct.textContent = String(u.percent || 0) + "%";
+      els.updateProgressFill.style.width = String(u.percent || 0) + "%";
+      els.updateErrorText.classList.add("hidden");
+    } else if (u.state === "launching") {
+      els.updateProgressWrap.classList.remove("hidden");
+      els.updateProgressMsg.textContent = "Verified. Launching installer and closing Map Studio...";
+      els.updateProgressPct.textContent = "100%";
+      els.updateProgressFill.style.width = "100%";
+      els.updateErrorText.classList.add("hidden");
+    } else if (u.state === "portable_ready") {
+      els.updateProgressWrap.classList.remove("hidden");
+      els.updateProgressMsg.textContent = "Verified ZIP saved to " + (u.portable_path || "Downloads") + " (revealed in Explorer).";
+      els.updateProgressPct.textContent = "100%";
+      els.updateProgressFill.style.width = "100%";
+      els.updateErrorText.classList.add("hidden");
+    } else if (u.error) {
+      els.updateProgressWrap.classList.remove("hidden");
+      els.updateProgressMsg.textContent = "Update did not complete";
+      els.updateProgressPct.textContent = "";
+      els.updateProgressFill.style.width = "0%";
+      els.updateErrorText.textContent = u.error;
+      els.updateErrorText.classList.remove("hidden");
+    } else {
+      els.updateProgressWrap.classList.add("hidden");
+      els.updateErrorText.classList.add("hidden");
+    }
+  }
+
+  function openUpdateModal(u) {
+    paintUpdateModal(u || state.update);
+    els.updateModal.classList.remove("hidden");
+  }
+
   function cacheElements() {
     [
       "winTitleDrag", "btnWinMin", "btnWinMax", "btnWinClose", "winResizeGrip",
-      "activeMapTitle", "pillGameStatus", "pillDisk", "pillCache",
-      "btnSettings", "btnCleanCache", "btnSaveMap", "btnExportZip",
+      "brandVer", "activeMapTitle", "pillGameStatus", "pillDisk", "pillCache",
+      "btnSettings", "btnCleanCache", "btnSaveMap", "btnExportZip", "btnUpdateAvailable",
       "mapSearch", "btnRefreshMaps", "mapList", "btnBakeMap", "btnBakeAllUnbaked",
       "btnView3D", "btnView2D", "btnFlyToggle", "flySpeedPill", "btnToggleLayers", "selColorMode",
       "errorBanner", "errorBannerTitle", "errorBannerMsg", "errorBannerPath",
@@ -3564,7 +3808,13 @@
       "seedX", "seedY", "seedZ", "btnAddSeed", "seedsList", "btnRebakeSeeds",
       "settingsModal", "btnCloseSettings", "btnCancelSettings", "btnSaveSettings",
       "setPlutDir", "setGameDir", "setWorkRoot", "hintPlutDir", "hintGameDir",
-      "btnPickPlut", "btnPickGame", "btnPickWork", "toastStack",
+      "btnPickPlut", "btnPickGame", "btnPickWork",
+      "chkAutoUpdate", "txtInstalledVer", "btnCheckUpdatesNow", "hintUpdateStatus",
+      "updateModal", "btnCloseUpdate", "updateModalTitle", "updateLeadText",
+      "updateUrlLink", "updateSummaryText", "updateBakeWarn", "updateLoopWarn",
+      "updateProgressWrap", "updateProgressMsg", "updateProgressPct", "updateProgressFill",
+      "updateErrorText", "btnUpdateDisable", "btnUpdateSkip", "btnUpdateNotNow", "btnUpdateApply",
+      "toastStack",
     ].forEach(function (id) {
       els[id] = $(id);
     });
@@ -3587,12 +3837,15 @@
         hidden: Boolean(document.hidden),
       };
     };
-    if (api()) {
+    function onApiReady() {
       refreshAll(false);
+      refreshUpdateStatus();
+      setTimeout(function () { refreshUpdateStatus(); }, 3200);
+    }
+    if (api()) {
+      onApiReady();
     } else {
-      window.addEventListener("pywebviewready", function () {
-        refreshAll(false);
-      });
+      window.addEventListener("pywebviewready", onApiReady);
     }
   }
 

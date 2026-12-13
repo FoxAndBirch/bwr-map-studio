@@ -25,6 +25,7 @@ binaries = [
 ]
 datas = [
     (str(SPEC_DIR / "bwmapcap_spawn.gsc"), "bin"),
+    (str(SPEC_DIR / "version.json"), "mapstudio"),
     (str(GUI_DIR / "index.html"), "mapstudio/gui"),
     (str(GUI_DIR / "studio.css"), "mapstudio/gui"),
     (str(GUI_DIR / "studio.js"), "mapstudio/gui"),
@@ -68,6 +69,7 @@ hiddenimports = [
     "pythonnet",
     "api",
     "cli",
+    "updater",
     "capture",
     "map_names",
     "pure_db3_world",
@@ -85,6 +87,7 @@ hiddenimports = [
     "physics",
     "gameobjects",
     "v2_hazards",
+    "steep_walk_audit",
     "bnav",
     "bnm1",
     "btz",

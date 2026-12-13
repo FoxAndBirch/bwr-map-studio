@@ -5,8 +5,8 @@ Single lightweight, pure-Python, ASCII-only source shared by:
   - tools/mapstudio/capture.py, cli.py, gui/api.py (Map Studio Baker GUI & CLI)
 
 Matches tools/botplay.py::SHIPPED_MAP_NAMES and botwarfare/ui/bots_nextmatch.lua
-on all 52 shipped IW5/DLC/ported maps (plus mp_test) and adds the 7 ported
-MW2/CoD4 usermaps shipped in the 59-map v2 navmesh set.
+on all 52 shipped IW5/DLC/ported maps (plus mp_test) and adds the 14 ported
+MW2/CoD4 usermaps shipped in the 66-map v2 navmesh set.
 Safe for PyInstaller frozen bundles (no external imports or file I/O).
 """
 
@@ -26,15 +26,21 @@ MAP_DISPLAY_NAMES: dict[str, str] = {
     "mp_carbon": "Carbon",
     "mp_cement": "Foundation",
     "mp_checkpoint": "Karachi",
+    "mp_citystreets": "District",
     "mp_compact": "Salvage",
     "mp_complex": "Bailout",
+    "mp_convoy": "Ambush",
+    "mp_countdown": "Countdown",
     "mp_courtyard_ss": "Erosion",
     "mp_crash": "Crash",
+    "mp_creek": "Creek",
+    "mp_crossfire": "Crossfire",
     "mp_crosswalk_ss": "Intersection",
     "mp_derail": "Derail",
     "mp_dome": "Dome",
     "mp_estate": "Estate",
     "mp_exchange": "Downturn",
+    "mp_farm": "Downpour",
     "mp_favela": "Favela",
     "mp_fuel2": "Fuel",
     "mp_hardhat": "Hardhat",
@@ -63,6 +69,7 @@ MAP_DISPLAY_NAMES: dict[str, str] = {
     "mp_rust": "Rust",
     "mp_seatown": "Seatown",
     "mp_shipbreaker": "Decommission",
+    "mp_shipment": "Shipment",
     "mp_six_ss": "Vortex",
     "mp_storm": "Storm",
     "mp_subbase": "Sub Base",

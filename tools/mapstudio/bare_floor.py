@@ -270,11 +270,61 @@ def _coarse_32u_flood(
     surface: dict[tuple[int, int, int], float] = {}
     frontier: list[tuple[int, int, int, float]] = []
 
+    # Map each snapped seed to its nearest clear 32u grid corner(s) reachable from the exact
+    # seed point so wall-adjacent spawns (whose nearest rounded 32u center clips inside a wall,
+    # e.g. rotated buildings on mp_crossfire) still enter the 32u wavefront cleanly.
+    seed_pts: list[tuple[float, float, float]] = []
     for x, y, z in snapped_seeds:
         if bounds is not None:
             if not (bounds[0] <= x <= bounds[1] and bounds[2] <= y <= bounds[3] and bounds[4] <= z <= bounds[5]):
                 continue
         if hazards is not None and not hazards.is_safe_point((float(x), float(y), float(z))):
+            continue
+        seed_pts.append((float(x), float(y), float(z)))
+
+    corner_pairs: list[tuple[int, int, int, float]] = []  # (seed_idx, cx, cy, z)
+    pa_sc: list[list[float]] = []
+    pb_sc: list[list[float]] = []
+    for si, (x, y, z) in enumerate(seed_pts):
+        x0 = int(math.floor(x / P))
+        y0 = int(math.floor(y / P))
+        for cx in (x0, x0 + 1):
+            if bounds is not None and not (bounds[0] <= cx * P <= bounds[1]):
+                continue
+            for cy in (y0, y0 + 1):
+                if bounds is not None and not (bounds[2] <= cy * P <= bounds[3]):
+                    continue
+                corner_pairs.append((si, cx, cy, z))
+                pa_sc.append([x, y, z + 2.0])
+                pb_sc.append([cx * P, cy * P, z + 2.0])
+
+    seed_added: set[int] = set()
+    if corner_pairs:
+        _, raw_sc = _nhost_box_traces(
+            w,
+            np.asarray(pa_sc, dtype=np.float32),
+            np.asarray(pb_sc, dtype=np.float32),
+            CROUCH_BOX,
+            nhost_exe=nhost_exe,
+            workers=workers,
+        )
+        f_sc, ss_sc, _, g_sc, _ = _parse_raw44(raw_sc)
+        ok_sc = ((~ss_sc) & (f_sc >= 0.999)) | g_sc
+        for idx_sc in np.flatnonzero(ok_sc):
+            si, cx, cy, z = corner_pairs[int(idx_sc)]
+            if hazards is not None and not hazards.is_safe_point((float(cx * P), float(cy * P), float(z))):
+                continue
+            zb = int(round(z / ZB))
+            k = (cx, cy, zb)
+            seed_added.add(si)
+            if k not in visited:
+                visited[k] = z
+                surface[k] = z
+                probed.add(k)
+                frontier.append((cx, cy, zb, z))
+
+    for si, (x, y, z) in enumerate(seed_pts):
+        if si in seed_added:
             continue
         cx, cy = int(round(x / P)), int(round(y / P))
         zb = int(round(z / ZB))
@@ -615,6 +665,56 @@ def _select_island_mantle_candidates(
         min(g_hi_z, max(b[5] for b in iso_boxes) + 32.0),
     )
     return list(cands.values()), f_bounds
+
+
+def _find_reachable_ladder_top_seeds(
+    coarse: dict[tuple[int, int, int], float],
+    ladder_faces: list[dict[str, Any]],
+) -> list[tuple[float, float, float]]:
+    """Return top-of-ladder seeds ONLY for ladders whose bottom is reached by the spawn-seeded 32u floor.
+
+    Prevents out-of-bounds decorative ladders outside the map perimeter (e.g. mp_shipment's watchtower
+    outside the north fence) from seeding unplayable background terrain.
+    """
+    if not ladder_faces or not coarse:
+        return []
+    coarse_xy: dict[tuple[int, int], list[float]] = defaultdict(list)
+    for (cx, cy, _zb), zc in coarse.items():
+        coarse_xy[(cx, cy)].append(float(zc))
+
+    seeds: list[tuple[float, float, float]] = []
+    for f in ladder_faces:
+        nh = f["normal"]
+        c = f["centre"]
+        zmin, zmax = float(f["z"][0]), float(f["z"][1])
+        if zmax - zmin < 24.0:
+            continue
+        zmid = float(f.get("zmid", 0.5 * (zmin + zmax)))
+        lean = float(f.get("lean", 0.0))
+        cb = c + nh * (lean * (zmin - zmid))
+        # Check whether the ladder bottom sits on the spawn-reached 32u floor
+        bot_reached = False
+        for dist in (20.0, 28.0, 36.0, 48.0):
+            bx = float(cb[0] + nh[0] * dist)
+            by = float(cb[1] + nh[1] * dist)
+            gx, gy = int(round(bx / 32.0)), int(round(by / 32.0))
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for zc in coarse_xy.get((gx + dx, gy + dy), ()):
+                        if abs(zc - zmin) <= 56.0:
+                            bot_reached = True
+                            break
+                    if bot_reached:
+                        break
+                if bot_reached:
+                    break
+            if bot_reached:
+                break
+        if not bot_reached:
+            continue
+        ct = c + nh * (lean * (zmax - zmid))
+        seeds.append((float(ct[0] - nh[0] * 24.0), float(ct[1] - nh[1] * 24.0), zmax + 12.0))
+    return seeds
 
 
 def _find_reachable_mantle_top_seeds(
@@ -993,6 +1093,7 @@ def bake_bare_floor(
     cap: dict[str, Any] | None = None,
     extra_seeds: list[tuple[float, float, float]] | None = None,
     mantle_faces: list[dict[str, Any]] | None = None,
+    ladder_faces: list[dict[str, Any]] | None = None,
     hazards: Any = None,
 ) -> dict[str, Any]:
     """Generate an 8u BNAV v2/v3 floor strictly from a map's own capture (zero history)."""
@@ -1020,6 +1121,25 @@ def bake_bare_floor(
     coarse = _coarse_32u_flood(
         world, snapped_all, nhost_exe=nhost_exe, workers=workers, adj_out=coarse_adj, hazards=hazards
     )
+    ladder_top_seeds: list[tuple[float, float, float]] = []
+    if ladder_faces:
+        raw_lad = _find_reachable_ladder_top_seeds(coarse, ladder_faces)
+        if raw_lad:
+            ladder_top_seeds = _snap_points(world, raw_lad, nhost_exe=nhost_exe, workers=workers, hazards=hazards)
+        if ladder_top_seeds:
+            l_coarse = _coarse_32u_flood(
+                world,
+                ladder_top_seeds,
+                nhost_exe=nhost_exe,
+                workers=workers,
+                adj_out=coarse_adj,
+                hazards=hazards,
+            )
+            for k, zc in l_coarse.items():
+                if k not in coarse:
+                    coarse[k] = zc
+            snapped_all = list(snapped_all) + ladder_top_seeds
+            snapped_extra = list(snapped_extra) + ladder_top_seeds
     mantle_top_seeds: list[tuple[float, float, float]] = []
     if mantle_faces:
         mantle_top_seeds, m_bounds = _find_reachable_mantle_top_seeds(

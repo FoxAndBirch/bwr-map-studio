@@ -1306,7 +1306,7 @@ def _scan_xmodels(zone: bytes, lo: int, hi: int) -> List[Tuple[int, str]]:
         ):
             nb = zone[q + 4]
             ns = zone[q + 6]
-            if 1 <= nb <= 128 and 1 <= ns <= 128:
+            if 1 <= nb <= 128 and 1 <= ns <= 254:
                 dr = struct.unpack_from("<6f", zone, q + 264)
                 if all(math.isfinite(x) for x in dr) and min(dr[3:6]) >= -1e-4 and max(dr[3:6]) < 65536.0:
                     end = zone.find(b"\x00", q + XMODEL_REC, min(hi, q + XMODEL_REC + 128))

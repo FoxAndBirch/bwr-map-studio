@@ -32,7 +32,13 @@ jobs:
           } else {
             $ver = "dev"
           }
+          $verClean = $ver -replace '^[vV]', ''
+          $isPre = if ($verClean -match '-') { "true" } else { "false" }
+          $makeLatest = if ($isPre -eq "true") { "false" } else { "true" }
           echo "version=$ver" >> $env:GITHUB_OUTPUT
+          echo "version_clean=$verClean" >> $env:GITHUB_OUTPUT
+          echo "is_prerelease=$isPre" >> $env:GITHUB_OUTPUT
+          echo "make_latest=$makeLatest" >> $env:GITHUB_OUTPUT
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -56,6 +62,25 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           python -m compileall -q tools
+
+      - name: Stamp bundled Map Studio version.json
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $verClean = "${{ steps.meta.outputs.version_clean }}"
+          if ($verClean -match '^\d+\.\d+\.\d+') {
+            $verObj = [ordered]@{
+              version = $verClean
+              repo = "FoxAndBirch/bwr-map-studio"
+            }
+            $jsonText = ($verObj | ConvertTo-Json -Depth 4) + "`n"
+            [System.IO.File]::WriteAllText(
+              (Join-Path (Get-Location).Path "tools/mapstudio/version.json"),
+              $jsonText,
+              (New-Object System.Text.UTF8Encoding($false))
+            )
+          }
+          Get-Content "tools/mapstudio/version.json"
 
       - name: Build frozen bwr-bake.exe (CLI) and BWR-MapStudio.exe (Desktop GUI)
         shell: pwsh
@@ -153,13 +178,70 @@ jobs:
 
           # 4. Top-level SHA256SUMS.txt
           $sumLines = @()
+          $hashes = @{}
           foreach ($f in @($setupExe, $portableZip, $cliZip)) {
             $hash = (Get-FileHash -Path $f -Algorithm SHA256).Hash.ToLowerInvariant()
             $name = Split-Path -Leaf $f
+            $hashes[$name] = $hash
             $sumLines += "$hash  $name"
           }
           $sumLines | Set-Content -Path (Join-Path $outDir "SHA256SUMS.txt") -Encoding ascii
           Get-Content (Join-Path $outDir "SHA256SUMS.txt")
+
+          # 5. Generate signed latest.json + latest.json.sig for auto-updater
+          $verClean = "${{ steps.meta.outputs.version_clean }}"
+          $setupName = Split-Path -Leaf $setupExe
+          $portName = Split-Path -Leaf $portableZip
+          $cliName = Split-Path -Leaf $cliZip
+          $repoSlug = "FoxAndBirch/bwr-map-studio"
+          $manifestObj = [ordered]@{
+            schema_version = 1
+            key_id = "foxandbirch-release-2026-1"
+            repo = $repoSlug
+            version = if ($verClean -match '^\d+\.\d+\.\d+') { $verClean } else { "0.0.0" }
+            tag = $ver
+            published_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            release_url = "https://github.com/$repoSlug/releases/tag/$ver"
+            summary = "BWR Map Studio $ver release."
+            installer = [ordered]@{
+              filename = $setupName
+              url = "https://github.com/$repoSlug/releases/download/$ver/$setupName"
+              sha256 = $hashes[$setupName]
+              size_bytes = (Get-Item $setupExe).Length
+            }
+            portable = [ordered]@{
+              filename = $portName
+              url = "https://github.com/$repoSlug/releases/download/$ver/$portName"
+              sha256 = $hashes[$portName]
+              size_bytes = (Get-Item $portableZip).Length
+            }
+            cli = [ordered]@{
+              filename = $cliName
+              url = "https://github.com/$repoSlug/releases/download/$ver/$cliName"
+              sha256 = $hashes[$cliName]
+              size_bytes = (Get-Item $cliZip).Length
+            }
+          }
+          $latestJsonPath = Join-Path $outDir "latest.json"
+          $latestSigPath = Join-Path $outDir "latest.json.sig"
+          $manifestJson = ($manifestObj | ConvertTo-Json -Depth 6) + "`n"
+          [System.IO.File]::WriteAllText($latestJsonPath, $manifestJson, (New-Object System.Text.UTF8Encoding($false)))
+
+          if ($env:RELEASE_SIGNING_PRIVATE_KEY_PEM) {
+            if (-not (Test-Path "tools/sign_release.py")) {
+              throw "Missing tools/sign_release.py required for release signing."
+            }
+            python tools/sign_release.py --sign --in $latestJsonPath --out $latestSigPath
+            if ($LASTEXITCODE -ne 0) { throw "Failed to sign latest.json." }
+            $pubHex = (python tools/sign_release.py --pub-from-key).Trim()
+            if ($LASTEXITCODE -ne 0 -or -not $pubHex) { throw "Failed to derive public key hex from signing key." }
+            python tools/sign_release.py --verify --pub-hex $pubHex --in $latestJsonPath --sig $latestSigPath
+            if ($LASTEXITCODE -ne 0) { throw "Failed to verify latest.json.sig." }
+          } elseif ("${{ github.ref_type }}" -eq "tag") {
+            throw "RELEASE_SIGNING_PRIVATE_KEY_PEM secret is required for tagged releases."
+          }
+        env:
+          RELEASE_SIGNING_PRIVATE_KEY_PEM: ${{ secrets.RELEASE_SIGNING_PRIVATE_KEY_PEM }}
 
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4
@@ -169,13 +251,19 @@ jobs:
             release-out/*.exe
             release-out/*.zip
             release-out/SHA256SUMS.txt
+            release-out/latest.json
+            release-out/latest.json.sig
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          prerelease: ${{ steps.meta.outputs.is_prerelease == 'true' }}
+          make_latest: ${{ steps.meta.outputs.make_latest }}
           files: |
             release-out/*.exe
             release-out/*.zip
             release-out/SHA256SUMS.txt
+            release-out/latest.json
+            release-out/latest.json.sig
           generate_release_notes: true

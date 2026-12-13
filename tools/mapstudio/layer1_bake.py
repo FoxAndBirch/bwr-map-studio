@@ -657,9 +657,9 @@ def _propose_ladders(
         c_top = c + nh * (lean * (zmax - zmid))
 
         src_ci = None
-        for dist in (20.0, 28.0, 36.0):
+        for dist in (16.0, 24.0, 32.0, 44.0):
             px, py = float(c_bot[0] + nh[0] * dist), float(c_bot[1] + nh[1] * dist)
-            src_ci = _snap_nav(nav, px, py, zmin, r_cells=3, dz_tol=40.0)
+            src_ci = _snap_nav(nav, px, py, zmin, r_cells=3, dz_tol=56.0)
             if src_ci is not None:
                 break
         if src_ci is None:
@@ -819,19 +819,15 @@ def _verify_worker(
                 _h, steps = wk.step_batch(cmds, return_all=True)
                 if not steps:
                     continue
-                if _extract_fall_damage_hp(steps) > 0:
-                    continue
-                if any(not hazards.is_safe_point(st["origin"]) for st in steps):
-                    continue
-                saw_ladder = any((int(st["pm_flags"]) & PMF_LADDER) != 0 for st in steps)
-                if not saw_ladder:
-                    continue
+                saw_ladder = False
                 land_st = None
                 land_idx = None
                 for i, st in enumerate(steps):
                     ox, oy, oz = st["origin"]
                     on_lad = (int(st["pm_flags"]) & PMF_LADDER) != 0
-                    if (not on_lad) and st["ground_entity"] != ENTITYNUM_NONE and (oz - sz) >= 24.0:
+                    if on_lad:
+                        saw_ladder = True
+                    if saw_ladder and (not on_lad) and st["ground_entity"] != ENTITYNUM_NONE and (oz - sz) >= 24.0:
                         ci = _snap_nav(nav, ox, oy, oz, r_cells=3, dz_tol=28.0)
                         if ci is not None and ci != cand["src_idx"] and (float(zs[ci]) - sz) >= 24.0:
                             land_st = (i, st)
@@ -840,6 +836,11 @@ def _verify_worker(
                 if land_st is None or land_idx is None:
                     continue
                 tick_i, _st = land_st
+                seg = steps[: tick_i + 2]
+                if _extract_fall_damage_hp(seg) > 0:
+                    continue
+                if any(not hazards.is_safe_point(st["origin"]) for st in seg):
+                    continue
                 lx, ly, lz = float(xs[land_idx]), float(ys[land_idx]), float(zs[land_idx])
                 passed.append({
                     **cand,
@@ -855,19 +856,15 @@ def _verify_worker(
                 _h, steps = wk.step_batch(cmds, return_all=True)
                 if not steps:
                     continue
-                if _extract_fall_damage_hp(steps) > 0:
-                    continue
-                if any(not hazards.is_safe_point(st["origin"]) for st in steps):
-                    continue
-                saw_ladder = any((int(st["pm_flags"]) & PMF_LADDER) != 0 for st in steps)
-                if not saw_ladder:
-                    continue
+                saw_ladder = False
                 land_st = None
                 land_idx = None
                 for i, st in enumerate(steps):
                     ox, oy, oz = st["origin"]
                     on_lad = (int(st["pm_flags"]) & PMF_LADDER) != 0
-                    if (not on_lad) and st["ground_entity"] != ENTITYNUM_NONE and (sz - oz) >= 36.0:
+                    if on_lad:
+                        saw_ladder = True
+                    if saw_ladder and (not on_lad) and st["ground_entity"] != ENTITYNUM_NONE and (sz - oz) >= 36.0:
                         ci = _snap_nav(nav, ox, oy, oz, r_cells=3, dz_tol=28.0)
                         if ci is not None and ci != cand["src_idx"] and (sz - float(zs[ci])) >= 36.0:
                             land_st = (i, st)
@@ -876,6 +873,11 @@ def _verify_worker(
                 if land_st is None or land_idx is None:
                     continue
                 tick_i, _st = land_st
+                seg = steps[: tick_i + 2]
+                if _extract_fall_damage_hp(seg) > 0:
+                    continue
+                if any(not hazards.is_safe_point(st["origin"]) for st in seg):
+                    continue
                 lx, ly, lz = float(xs[land_idx]), float(ys[land_idx]), float(zs[land_idx])
                 passed.append({
                     **cand,
@@ -1393,8 +1395,10 @@ def bake_layer1_links(
 
     passed_normal = _run_pool(world, normal_cands)
     passed_sill: list[dict[str, Any]] = []
-    if sill_drops:
+    w_broken: pdw.PureDB3World | None = None
+    if sill_drops or pane_links:
         w_broken = _clone_world_broken_glass(world)
+    if sill_drops:
         passed_sill = _run_pool(w_broken, sill_drops)
 
     passed = passed_normal + passed_sill
@@ -1402,8 +1406,10 @@ def bake_layer1_links(
     links, mantles_clearance_rejected = filter_mantle_landing_clearance(
         mapname, raw_links, world=world, workers=workers
     )
+    # Exclude breakable glass when filtering k=1 drops so window-sill exits are preserved
+    # while solid walls and pillars are still rejected.
     links, drops_wall_pierce_rejected = filter_drop_wall_clearance(
-        mapname, links, world=w_broken if sill_drops else world, workers=workers
+        mapname, links, world=w_broken if w_broken is not None else world, workers=workers
     )
     by_kind = collections.Counter(l["move_kind"] for l in links)
     stats = {
@@ -1511,6 +1517,19 @@ def selftest() -> int:
     check(
         rej_dr == 2 and len(kept_dr) == 2 and [l["kind"] for l in kept_dr] == [BNA_KIND_DROP, BNA_KIND_MANTLE],
         f"KG7 filter_drop_wall_clearance must reject lk#541/296 and keep lk#808 + mantle: rej={rej_dr} kept={kept_dr}",
+    )
+    # KG8 + KB11: breakable glass window-sill drop preserved when glass is excluded while solid wall drop stays rejected
+    glass_pane_brush = (-2820.0, 7000.0, 2828.0, -2814.0, 7120.0, 2940.0, 0x8000001)
+    sill_drop = {"kind": BNA_KIND_DROP, "move_kind": "drop", "center_take": [-2816.0, 7056.0, 2828.1], "center_land": [-2792.0, 7056.0, 2792.1]}
+    solid_wall_drop = {"kind": BNA_KIND_DROP, "move_kind": "drop", "center_take": [-4936.0, 2728.0, 1311.0], "center_land": [-4976.0, 2672.0, 1270.0]}
+    check(
+        not drop_sweep_clears_solid_brushes(sill_drop["center_take"], sill_drop["center_land"], radar_brushes + [glass_pane_brush]),
+        "KB11 intact glass pane overlaps sill drop sweep",
+    )
+    kept_ng, rej_ng = filter_drop_wall_clearance("mp_highrise", [sill_drop, solid_wall_drop], brushes=radar_brushes)
+    check(
+        rej_ng == 1 and len(kept_ng) == 1 and kept_ng[0]["center_take"] == sill_drop["center_take"],
+        f"KG8 noglass filter must keep glass-sill drop and reject solid-wall drop: rej={rej_ng} kept={kept_ng}",
     )
 
     if fails:
