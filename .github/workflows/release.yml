@@ -16,7 +16,9 @@ permissions:
 
 jobs:
   build-and-release:
-    runs-on: windows-latest
+    # Pin to windows-2022 (Visual Studio 2022 / MSVC v143 / 14.4x):
+    # Plutonium r5369 (built with MSVC 14.44) rejects x86 plugin DLLs (bwmapcap.dll) built with VS 2026 (v145 / 14.52+).
+    runs-on: windows-2022
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -94,6 +96,31 @@ jobs:
           if (-not (Test-Path "build-studio/dist/BWR-MapStudio.exe")) {
             throw "Expected build-studio/dist/BWR-MapStudio.exe was not produced."
           }
+
+      - name: Verify bwmapcap.dll PE linker version (VS 2022 v143)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          @'
+          import struct
+          import sys
+          from pathlib import Path
+
+          p = Path("build-cli/staged_bin/bwmapcap.dll")
+          if not p.is_file():
+              sys.exit(f"FAIL: missing {p}")
+          b = p.read_bytes()
+          pe = struct.unpack_from("<I", b, 0x3C)[0]
+          mach = struct.unpack_from("<H", b, pe + 4)[0]
+          lmaj, lmin = struct.unpack_from("<BB", b, pe + 24 + 2)
+          print(f"PE check {p.as_posix()}: machine=0x{mach:04x} linker={lmaj}.{lmin}")
+          if mach != 0x014C:
+              sys.exit(f"FAIL: {p} is not x86 (0x{mach:04x})")
+          if not (lmaj == 14 and 30 <= lmin <= 49):
+              sys.exit(f"FAIL: {p} linker {lmaj}.{lmin} is outside VS 2022 v143 range (14.30-14.49); Plutonium rejects v145 (14.50+) plugin DLLs")
+          print("PE linker version gate PASS (bwmapcap.dll is v143 x86)")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw "PE linker version gate failed." }
 
       - name: Verify frozen executable hygiene
         shell: pwsh
