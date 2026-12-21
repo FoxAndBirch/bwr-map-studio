@@ -93,10 +93,21 @@ CELL = struct.Struct("<iifI")                          # 16 bytes
 NO_AREA = 0xFFFFFFFF   # v3 (pin 13): a cleared or masked cell keeps its place in the cells table with no area
 REP_NONE = 0xFFFFFFFF  # cell-less area representative sentinel (ncells 0): position lookup never returns it
 LINK_VERIFIED, LINK_PROVISIONAL, LINK_RUNUP_ONLY = 1, 2, 4
-# AREA flags: bits 0-1 the support class (Q5's filter); bit 2 (v4 only, spec and polygon 11-10) NO-STAND: the area's
+# AREA flags: bits 0-1 the support class (Q5's filter); bit 2 (v4+, spec and polygon 11-10) NO-STAND: the area's
 # cells are floor a body passes over and no body stands on (a set-down SETTLES there), so routes cross it and Q5/Q6
-# never answer it. The loader refuses bits 2-7 in v2 and v3, bits 3-7 in v4
+# never answer it; bits 3-4 (v4+, WaW/T4 backwards-compatible extension) 2-bit water-depth tier:
+#   0 (0x00) DRY   (< 3 u)
+#   1 (0x08) ANKLE (3..23.99 u, strips prone)
+#   2 (0x10) KNEE  (24..44.99 u, strips prone + blocks mantle)
+#   3 (0x18) CHEST (>= 45 u, combat-avoid / swim 0.8x / no ADS; >= 54 u drowns)
+# The loader refuses bits 2-7 (0xFC) in v2/v3 and bits 5-7 (0xE0) in v4+. Existing IW5 files keep bits 3-4 zero.
 AREA_NO_STAND = 4
+AREA_WATER_SHIFT = 3
+AREA_WATER_MASK = 0x18
+AREA_WATER_DRY = 0
+AREA_WATER_ANKLE = 1
+AREA_WATER_KNEE = 2
+AREA_WATER_CHEST = 3
 RUN = 190.0
 TYPED = 255
 WALKED = 1
@@ -149,9 +160,11 @@ def _components(B):
     # too, or the one-way promotion below reads a stand area and a prone area a drop apart as one both-ways outline
     # (the first stance build refused 12 such portals, 11-13 04:00, e.g. 11 -> 389 at 33.3 u)
     sc = B.get("stance_class")
+    wt = B.get("water_tier")
 
     def joined(a, b):
         return ((part is None or part[a] == part[b]) and (sc is None or sc[a] == sc[b]) and
+                (wt is None or wt[a] == wt[b]) and
                 any(int(to[a, d]) == b and code[a, d] == WALKED for d in range(8)) and
                 any(int(to[b, d]) == a and code[b, d] == WALKED for d in range(8)))
     comp = {}
@@ -639,6 +652,25 @@ def link_policy_v5(kind, vmin, vmax, take_z, land_z, margin=0.0, rise_min=None):
 
 
 STANCE_SHIFT = 40    # the stance class's place in the builders' split key, above the mode masks (bits 1..32)
+WATER_SHIFT = 44     # 2-bit water-depth tier in the builders' split key (values 0..3), above STANCE_SHIFT
+
+
+def load_water_tiers(water_tiers, floor_sha_hex, n):
+    """water_tiers.py's sidecar (bna-water-tiers-v1) or an in-memory length-n sequence of ints in 0..3.
+    Returns (tiers_int64_array, sha256_digest). Refused unless made on this floor with valid tiers 0..3."""
+    if isinstance(water_tiers, (str, Path)):
+        raw = Path(water_tiers).read_bytes()
+        wj = json.loads(raw)
+        if wj.get("schema") != "bna-water-tiers-v1" or wj.get("floor") != floor_sha_hex:
+            raise ValueError(f"{water_tiers}: schema {wj.get('schema')!r}, or made on another floor")
+        arr = np.asarray(wj["tiers"], dtype=np.int64)
+        sha = hashlib.sha256(raw).digest()
+    else:
+        arr = np.asarray(water_tiers, dtype=np.int64)
+        sha = hashlib.sha256(b"bna-water-tiers-v1|" + np.asarray(arr, dtype=np.uint8).tobytes()).digest()
+    if len(arr) != n or not np.isin(arr, (0, 1, 2, 3)).all():
+        raise ValueError(f"water_tiers: {len(arr)} tiers for {n} cells, or a tier outside 0..3")
+    return arr, sha
 
 
 def load_stance(path, floor_sha_hex, n):
@@ -735,10 +767,10 @@ def _wallfit_set(on):
     polyborders.FALLBACKS.clear()
 
 
-def build(nav, links_json=None, asset_sha=b"\0" * 32, builder="rect", dev_cap=None, version=VERSION, mask=None,
+def build(nav, links_json=None, asset_sha=b"\0" * 32, builder="shared", dev_cap=None, version=VERSION, mask=None,
           nostand=None, typed=None, modes=None, stance=None, exact_edges=None, exact_mode="A", wallfit=None,
           mid_why=None, v1=False, anchors=None, corners=None, riser_dz=None, drop_half=None, cliff_dz=None,
-          clear_cells=None, strict18=False, forbid_joins=None, strict_forbid_twoway=False):
+          clear_cells=None, strict18=False, forbid_joins=None, strict_forbid_twoway=False, water_tiers=None):
     """dev_cap (nav 11-09, area-flatness-split): the builders split areas at polyareas.flat_parts borders, and the bake
     id names the cap; None builds exactly the file it always did. version (nav 11-10): 2 as before; 3 adds the no-area
     sentinel (every cell with no walked join out, and the named support mask's cells, keep their place in the cells table
@@ -762,17 +794,19 @@ def build(nav, links_json=None, asset_sha=b"\0" * 32, builder="rect", dev_cap=No
     cells table and membership are unchanged."""
     if version not in VERSIONS:
         raise ValueError(f"version {version}: the writer writes {VERSIONS}")
+    if builder not in ("shared", "convex"):
+        raise ValueError(f"unsupported builder {builder!r}: only 'shared' and 'convex' are supported ('rect' retired)")
     if modes is not None and version < 5:
         raise ValueError("mode masks need version 5")
     if (mask is not None or clear_cells is not None) and version < 3:
         raise ValueError("a mask or clear_cells needs version 3 or later: a v2 file has no no-area sentinel")
     if nostand is not None and version < 4:
         raise ValueError("no-stand areas need version 4: the area flag's bit 2 is refused before it")
+    if water_tiers is not None and version < 4:
+        raise ValueError("water-tier areas need version 4: the area flag's bits 3-4 are refused before it")
     if v1:
         if version < 3:
             raise ValueError("v1 builder needs version 3 or later (no-area sentinel for filtered stance/island cells)")
-        if builder == "rect":
-            builder = "shared"
         if corners is None:
             corners = 12
         if riser_dz is None:
@@ -851,6 +885,11 @@ def build(nav, links_json=None, asset_sha=b"\0" * 32, builder="rect", dev_cap=No
             n0 = int(F0["n"])
             split = (np.zeros(n0, dtype=np.int64) if split is None else split) | (scls << STANCE_SHIFT)
             stance_sha = hashlib.sha256(b"walld-min-v1|" + np.asarray(scls, dtype=np.uint8).tobytes()).digest()
+    wtiers, water_sha = None, None
+    if water_tiers is not None:
+        n0 = struct.unpack_from("<4sII5fiIIII64sII4s", raw, 0)[9]
+        wtiers, water_sha = load_water_tiers(water_tiers, floor_sha.hex(), n0)
+        split = (np.zeros(n0, dtype=np.int64) if split is None else split) | (wtiers << WATER_SHIFT)
     build.v1_filter_stats = None
     build.v1_extra_clear = None
     build.v1_link_stats = None
@@ -903,18 +942,17 @@ def build(nav, links_json=None, asset_sha=b"\0" * 32, builder="rect", dev_cap=No
         raise ValueError("wallfit needs exact edges (--exact-edges)")
     else:
         _wallfit_set(False)
-    if builder in ("convex", "shared"):
-        # "shared": the same convex areas with every border simplified once and straight (polyborders.py)
-        import polyconvex
-        B = polyconvex.build_convex(nav, corners=8 if corners is None else int(corners),
-                                    borders="shared" if builder == "shared" else "own",
-                                    dev_cap=dev_cap, clear=clear, split=split, exact=exact,
-                                    riser_dz=riser_dz, drop_half=0.0 if drop_half is None else float(drop_half),
-                                    cliff_dz=cliff_dz, fast_merge=bool(v1), F=F0)
-    else:
-        B = polyareas.build(nav, dev_cap=dev_cap, clear=clear, split=split, F=F0)
+    # "shared": convex areas with every border simplified once and straight (polyborders.py); "convex": own borders
+    import polyconvex
+    B = polyconvex.build_convex(nav, corners=8 if corners is None else int(corners),
+                                borders="shared" if builder == "shared" else "own",
+                                dev_cap=dev_cap, clear=clear, split=split, exact=exact,
+                                riser_dz=riser_dz, drop_half=0.0 if drop_half is None else float(drop_half),
+                                cliff_dz=cliff_dz, fast_merge=bool(v1), F=F0)
     if scls is not None:
         B["stance_class"] = scls
+    if wtiers is not None:
+        B["water_tier"] = wtiers
     ix, iy, z, to, code, cell, n = B["ix"], B["iy"], B["z"], B["to"], B["code"], B["cell"], B["n"]
     build.exact_edge_audit = None
     if exact is not None:
@@ -990,9 +1028,11 @@ def build(nav, links_json=None, asset_sha=b"\0" * 32, builder="rect", dev_cap=No
         if split is not None:
             ns = {int(split[c]) for c in pcs}
             if len(ns) != 1:
-                raise ValueError(f"area {k} holds cells of two split classes (no-stand, blocked_by, needs): a builder "
+                raise ValueError(f"area {k} holds cells of two split classes (no-stand, blocked_by, needs, water): a builder "
                                  f"crossed the split")
-            flags = AREA_NO_STAND if ns.pop() & 1 else 0
+            sv = ns.pop()
+            wt_val = (sv >> WATER_SHIFT) & 3
+            flags = (AREA_NO_STAND if ((sv & 1) or wt_val == AREA_WATER_CHEST) else 0) | (wt_val << AREA_WATER_SHIFT)
         if cbb is not None:
             ab, an = {int(cbb[c]) for c in pcs}, {int(cnd[c]) for c in pcs}
             if len(ab) != 1 or len(an) != 1:
@@ -1003,6 +1043,8 @@ def build(nav, links_json=None, asset_sha=b"\0" * 32, builder="rect", dev_cap=No
     # portals: walked joins between areas, spanned along their main axis, p left of travel
     from collections import defaultdict
     joins = defaultdict(list)
+    join_card_surv = defaultdict(int)
+    join_diag_surv = defaultdict(int)
     cross_dir = defaultdict(lambda: np.zeros(2))   # the sum of the joins' own crossing vectors, per portal
     crossings = _Crossings(B, ca, X, Y, strict18=bool(strict18)) if builder in ("convex", "shared") else None
     # Guard P2: under v1, suppress reverse cardinal AND diagonal WALKED cell joins
@@ -1032,6 +1074,7 @@ def build(nav, links_json=None, asset_sha=b"\0" * 32, builder="rect", dev_cap=No
                 dy_cv = int(iy[v]) - int(iy[c])
                 if abs(dx_cv) > 1 or abs(dy_cv) > 1:
                     continue
+                is_card_cv = (abs(dx_cv) + abs(dy_cv) == 1)
                 if glass_pairs and (
                     (c, v) in glass_pairs
                     or (dx_cv != 0 and dy_cv != 0 and (
@@ -1049,11 +1092,99 @@ def build(nav, links_json=None, asset_sha=b"\0" * 32, builder="rect", dev_cap=No
                         if pa == pb:
                             continue
                         joins[(pa, pb)].append((px, py, (z[c] + z[v]) / 2.0))
+                        if is_card_cv:
+                            join_card_surv[(pa, pb)] += 1
+                        else:
+                            join_diag_surv[(pa, pb)] += 1
                         cross_dir[(pa, pb)] += np.array([X[v] - X[c], Y[v] - Y[c]], dtype=float)
                     continue
-                joins[(a, int(ca[v]))].append(((X[c] + X[v]) / 2.0, (Y[c] + Y[v]) / 2.0, (z[c] + z[v]) / 2.0))
-                cross_dir[(a, int(ca[v]))] += np.array([X[v] - X[c], Y[v] - Y[c]], dtype=float)
+                b_area = int(ca[v])
+                joins[(a, b_area)].append(((X[c] + X[v]) / 2.0, (Y[c] + Y[v]) / 2.0, (z[c] + z[v]) / 2.0))
+                if is_card_cv:
+                    join_card_surv[(a, b_area)] += 1
+                else:
+                    join_diag_surv[(a, b_area)] += 1
+                cross_dir[(a, b_area)] += np.array([X[v] - X[c], Y[v] - Y[c]], dtype=float)
     build.v1_glass_walk_suppressed = glass_walk_suppressed
+
+    # Step 1.2 (Rev 3): Suppress narrow uphill forbidden-wall corner-sliver portals (e.g. mp_afghan a5123->a5142)
+    # where >=1 uphill cardinal edge (avg_dz >= 5.0u) is forbidden, 0 cardinal edges survive, AND the portal is a
+    # narrow corner-clip (<=2 surviving diagonals AND clipped portal span <=24u). Preserves broad parallel
+    # sloped-ramp seams (e.g. mp_overwatch a514->a510 with 33 downhill diagonals across a 256u seam).
+    polys_all = [p for _r, p, _c in B["areas"]]
+    suppressed_diag_pairs = set()
+    if forbid_set or strict_forbid_twoway:
+        forb_card_cnt = defaultdict(int)
+        forb_card_dz_sum = defaultdict(float)
+        seen_forb_card = set()
+        for u_, v_ in (forbid_set or ()):
+            if u_ >= n or v_ >= n:
+                continue
+            au_, av_ = int(ca[u_]), int(ca[v_])
+            if au_ < 0 or av_ < 0 or au_ == av_:
+                continue
+            if abs(int(ix[v_]) - int(ix[u_])) + abs(int(iy[v_]) - int(iy[u_])) == 1:
+                seen_forb_card.add((u_, v_))
+                forb_card_cnt[(au_, av_)] += 1
+                forb_card_dz_sum[(au_, av_)] += float(z[v_]) - float(z[u_])
+        if strict_forbid_twoway:
+            # Also detect cardinal uphill WALL edges already demoted in .nav (e.g. pipeline steep_walk_audit)
+            # where the reverse downhill direction (v -> u) is still WALKED and dz(u -> v) >= 5.0u.
+            for d_rev in (0, 2, 4, 6):
+                d_fwd = (d_rev + 4) % 8
+                vs_ = np.flatnonzero((code[:, d_rev] == WALKED) & (to[:, d_rev] >= 0))
+                if len(vs_) == 0:
+                    continue
+                us_ = to[vs_, d_rev]
+                mask_as = (
+                    (code[us_, d_fwd] == 2)
+                    & ((z[vs_] - z[us_]) >= 5.0)
+                    & (np.abs(ix[vs_] - ix[us_]) + np.abs(iy[vs_] - iy[us_]) == 1)
+                )
+                for u_i, v_i in zip(us_[mask_as].tolist(), vs_[mask_as].tolist()):
+                    if (u_i, v_i) in seen_forb_card:
+                        continue
+                    au_, av_ = int(ca[u_i]), int(ca[v_i])
+                    if au_ < 0 or av_ < 0 or au_ == av_:
+                        continue
+                    seen_forb_card.add((u_i, v_i))
+                    forb_card_cnt[(au_, av_)] += 1
+                    forb_card_dz_sum[(au_, av_)] += float(z[v_i]) - float(z[u_i])
+        for (a, b), pts in list(joins.items()):
+            cf = forb_card_cnt.get((a, b), 0)
+            if cf < 1 or join_card_surv.get((a, b), 0) > 0:
+                continue
+            if (forb_card_dz_sum[(a, b)] / float(cf)) < 5.0:
+                continue
+            if join_diag_surv.get((a, b), 0) > 2:
+                continue
+            P_c = np.array(pts)
+            if len(P_c) == 1:
+                plen = 0.0
+            else:
+                dv_c = P_c[:, :2] - P_c[:, :2].mean(axis=0)
+                ax_c = np.linalg.svd(dv_c, full_matrices=False)[2][0]
+                s_c = dv_c @ ax_c
+                p_c, q_c = P_c[int(np.argmin(s_c)), :2], P_c[int(np.argmax(s_c)), :2]
+                plen = float(np.linalg.norm(q_c - p_c))
+                if builder in ("convex", "shared"):
+                    sh_c = polys_all[a].boundary.intersection(polys_all[b].boundary)
+                    segs_c = [g for g in getattr(sh_c, "geoms", [sh_c]) if g.geom_type == "LineString" and g.length > 1e-6]
+                    if segs_c:
+                        seg_c = max(segs_c, key=lambda g: g.length)
+                        a0_c, a1_c = np.array(seg_c.coords[0]), np.array(seg_c.coords[-1])
+                        u_c = (a1_c - a0_c) / max(np.linalg.norm(a1_c - a0_c), 1e-9)
+                        t_c = (P_c[:, :2] - a0_c) @ u_c
+                        lo_c = max(0.0, float(t_c.min()) - cell / 2.0)
+                        hi_c = min(float(np.linalg.norm(a1_c - a0_c)), float(t_c.max()) + cell / 2.0)
+                        if hi_c > lo_c:
+                            plen = float(hi_c - lo_c)
+            if plen <= 24.0:
+                del joins[(a, b)]
+                cross_dir.pop((a, b), None)
+                suppressed_diag_pairs.add((a, b))
+    build.forbid_diag_suppressed = len(suppressed_diag_pairs)
+
     if crossings is not None:
         # a one-way portal between two areas of ONE component that share an edge is walkable both ways: both pieces lie
         # inside one both-ways outline and no slit parts them (nav 11-09). Across a slit, or meeting at a point, it keeps
@@ -1061,7 +1192,7 @@ def build(nav, links_json=None, asset_sha=b"\0" * 32, builder="rect", dev_cap=No
         # builders: 1 such pair in 8 files, against 33-135 slit and 6-38 point pairs a file.
         require_walked_twoway = bool(forbid_set) or bool(strict_forbid_twoway)
         for (a, b), pts in list(joins.items()):
-            if (b, a) in joins or crossings.area_comp[a] != crossings.area_comp[b]:
+            if (b, a) in joins or (b, a) in suppressed_diag_pairs or crossings.area_comp[a] != crossings.area_comp[b]:
                 continue
             if crossings.polys[a].boundary.intersection(crossings.polys[b].boundary).length > 0.5:
                 if strict18 and not any(
@@ -1358,6 +1489,149 @@ def build(nav, links_json=None, asset_sha=b"\0" * 32, builder="rect", dev_cap=No
             if drop_slivers:
                 portals = [pr_ for pi_, pr_ in enumerate(portals) if pi_ not in drop_slivers]
                 build.v1_sliver_dropped = len(drop_slivers)
+    # Post-suppression roach-motel compaction: if Step 1.2 corner-sliver portal suppression turned any
+    # tiny dead-end pocket (reachable from Primary SCC, unable to return to Primary via portals+links)
+    # into a roach motel, compact those non-anchor sink areas out cleanly (<20 ms, zero isolated islands).
+    build.forbid_diag_rm_pruned = 0
+    if v1 and suppressed_diag_pairs and areas:
+        na_rm = len(areas)
+        fwd_rm = [[] for _ in range(na_rm)]
+        rev_rm = [[] for _ in range(na_rm)]
+        for pr_ in portals:
+            u_r, v_r = int(pr_[0]), int(pr_[1])
+            if 0 <= u_r < na_rm and 0 <= v_r < na_rm and u_r != v_r:
+                fwd_rm[u_r].append(v_r)
+                rev_rm[v_r].append(u_r)
+        for m_ in members:
+            u_r, v_r = int(ca[int(m_[0])]), int(ca[int(m_[1])])
+            if 0 <= u_r < na_rm and 0 <= v_r < na_rm and u_r != v_r:
+                fwd_rm[u_r].append(v_r)
+                rev_rm[v_r].append(u_r)
+        # Iterative Kosaraju SCC to locate Primary largest-area SCC
+        vis_rm = [False] * na_rm
+        ord_rm = []
+        for s_r in range(na_rm):
+            if vis_rm[s_r]:
+                continue
+            vis_rm[s_r] = True
+            stk_r = [(s_r, 0)]
+            while stk_r:
+                u_r, idx_r = stk_r[-1]
+                if idx_r < len(fwd_rm[u_r]):
+                    stk_r[-1] = (u_r, idx_r + 1)
+                    v_r = fwd_rm[u_r][idx_r]
+                    if not vis_rm[v_r]:
+                        vis_rm[v_r] = True
+                        stk_r.append((v_r, 0))
+                else:
+                    stk_r.pop()
+                    ord_rm.append(u_r)
+        scc_id_rm = [-1] * na_rm
+        sccs_rm = []
+        for s_r in reversed(ord_rm):
+            if scc_id_rm[s_r] >= 0:
+                continue
+            cid_r = len(sccs_rm)
+            comp_r = []
+            scc_id_rm[s_r] = cid_r
+            q_r = collections.deque([s_r])
+            while q_r:
+                u_r = q_r.popleft()
+                comp_r.append(u_r)
+                for v_r in rev_rm[u_r]:
+                    if scc_id_rm[v_r] < 0:
+                        scc_id_rm[v_r] = cid_r
+                        q_r.append(v_r)
+            sccs_rm.append(comp_r)
+        prim_rm = max(sccs_rm, key=len)
+        from_p = [False] * na_rm
+        q_r = collections.deque(prim_rm)
+        for u_r in prim_rm:
+            from_p[u_r] = True
+        while q_r:
+            u_r = q_r.popleft()
+            for v_r in fwd_rm[u_r]:
+                if not from_p[v_r]:
+                    from_p[v_r] = True
+                    q_r.append(v_r)
+        to_p = [False] * na_rm
+        q_r = collections.deque(prim_rm)
+        for u_r in prim_rm:
+            to_p[u_r] = True
+        while q_r:
+            u_r = q_r.popleft()
+            for v_r in rev_rm[u_r]:
+                if not to_p[v_r]:
+                    to_p[v_r] = True
+                    q_r.append(v_r)
+        # Protect any area containing a spawn/anchor point so trapped spawns are never silently hidden
+        prot_areas_rm = set()
+        if anchors:
+            import polyfilter as _pf_rm
+            apts_rm = _pf_rm.load_anchor_points(anchors)
+            live_c_rm = np.flatnonzero(ca >= 0)
+            if len(live_c_rm) > 0 and apts_rm:
+                lx_r, ly_r, lz_r = X[live_c_rm], Y[live_c_rm], z[live_c_rm]
+                for ax_r, ay_r, az_r in apts_rm:
+                    d2_r = (lx_r - ax_r) ** 2 + (ly_r - ay_r) ** 2
+                    m_r = (d2_r <= (4.0 * cell) ** 2) & (np.abs(lz_r - az_r) <= 72.0)
+                    if np.any(m_r):
+                        sub_r = np.flatnonzero(m_r)
+                        best_k = sub_r[int(np.argmin(d2_r[sub_r] + (lz_r[sub_r] - az_r) ** 2))]
+                        prot_areas_rm.add(int(ca[live_c_rm[best_k]]))
+        # Restrict compaction strictly to tiny sink SCCs (<= 4 areas, <= 24 cells) DIRECTLY disconnected
+        # by Step 1.2 suppressed_diag_pairs (never silently erasing unrelated broken rooms/pits/balconies!).
+        suppressed_from = {int(a_s) for a_s, _b_s in suppressed_diag_pairs}
+        rm_areas = set()
+        rm_cells_cnt = 0
+        for comp_r in sccs_rm:
+            rep_r = comp_r[0]
+            if not (from_p[rep_r] and (not to_p[rep_r])):
+                continue
+            if not any(a_r in suppressed_from for a_r in comp_r):
+                continue
+            if any(a_r in prot_areas_rm for a_r in comp_r):
+                continue
+            comp_cells = sum(int(areas[a_r][10]) for a_r in comp_r)
+            if len(comp_r) <= 4 and comp_cells <= 24:
+                rm_areas.update(comp_r)
+                rm_cells_cnt += comp_cells
+        if rm_areas:
+            print(f"post-suppression corner-sliver sink areas compacted: {len(rm_areas)} areas ({rm_cells_cnt} cells)")
+            keep_ord = [a_r for a_r in range(na_rm) if a_r not in rm_areas]
+            rm_remap = np.full(na_rm, -1, dtype=np.int64)
+            for new_i, old_i in enumerate(keep_ord):
+                rm_remap[old_i] = new_i
+            areas = [areas[old_i] for old_i in keep_ord]
+            if version >= 5:
+                amask = [amask[old_i] for old_i in keep_ord]
+            portals = [
+                (int(rm_remap[p[0]]), int(rm_remap[p[1]]), *p[2:])
+                for p in portals
+                if int(rm_remap[p[0]]) >= 0 and int(rm_remap[p[1]]) >= 0
+            ]
+            ca = ca.copy()
+            live_m = ca >= 0
+            ca[live_m] = rm_remap[ca[live_m]]
+            if clear is not None:
+                clear = clear | (ca < 0)
+                build.v1_extra_clear = np.flatnonzero(clear & ~raw_base_clr).tolist()
+            # Filter any link whose member cell was cleared, keeping member offsets exact
+            f_idx = 26 if version >= 5 else 25 if version >= 4 else 24
+            c_idx = f_idx + 1
+            new_links, new_members = [], []
+            for L_ in links:
+                fst_, cnt_ = int(L_[f_idx]), int(L_[c_idx])
+                m_slice = members[fst_:fst_ + cnt_]
+                if any(ca[int(m_[0])] < 0 or ca[int(m_[1])] < 0 for m_ in m_slice):
+                    continue
+                L_list = list(L_)
+                L_list[f_idx] = len(new_members)
+                L_list[c_idx] = len(m_slice)
+                new_members.extend(m_slice)
+                new_links.append(tuple(L_list))
+            links, members = new_links, new_members
+            build.forbid_diag_rm_pruned = len(rm_areas)
     if version >= 5:
         # v5 (spec, one build two files): the needs-0 areas numbered FIRST, so the v4 subset keeps their ids
         order = sorted(range(len(areas)), key=lambda k: (amask[k][1] != 0, k))
@@ -1382,7 +1656,7 @@ def build(nav, links_json=None, asset_sha=b"\0" * 32, builder="rect", dev_cap=No
         tables += [b"".join(GROUP5.pack(g.encode().ljust(32, b"\0")) for g in groups),
                    b"".join(GAMETYPE5.pack(g.encode().ljust(32, b"\0"), a, 0) for g, a in gametypes)]
     bake_id = hashlib.sha256(floor_sha + links_sha + asset_sha + BUILDER.encode() +
-                             (b"" if builder == "rect" else b"|" + builder.encode()) +
+                             b"|" + builder.encode() +
                              # polyborders: walls trim up to half a cell, and so do step seams, once for
                              # both levels; walk-off seams keep their cell edges
                              (b"|seams-half|half-cell" if builder == "shared" else b"") +
@@ -1390,6 +1664,7 @@ def build(nav, links_json=None, asset_sha=b"\0" * 32, builder="rect", dev_cap=No
                              (b"" if version == 2 else b"|v%d" % version) +        # nav 11-10: v3 on, the version and
                              (b"" if mask_sha is None else b"|mask" + mask_sha) +   # the mask name the bake
                              (b"" if nostand_sha is None else b"|nostand" + nostand_sha) +
+                             (b"" if water_sha is None else b"|water" + water_sha) +
                              (b"" if stance_sha is None else b"|stance" + stance_sha) +
                              (b"" if exact_sha is None else b"|exact" + exact_mode.encode() + exact_sha) +
                              (b"" if exact_sha is None else b"|first-observed-leave|solid-fit|wall-tol05-vertices|bilateral-ends-v2") +
@@ -1452,7 +1727,7 @@ def subset_v4(data5, nostand_ok=True):
     return head + struct.pack("<I", fnv1a(head)) + b"".join(tables), sorted(int(c) for c in np.nonzero(gone_now)[0]), dict(dropped)
 
 
-def read(data, nav=None, mask=None, nostand=None, modes=None, dropped=None):
+def read(data, nav=None, mask=None, nostand=None, modes=None, dropped=None, water_tiers=None):
     """The file as dicts, after every check; raises ValueError naming the first that fails. Versions 2 to 5 (pin 14's
     loader reads 2 to 4, pin 15's 5); the v3 sentinel, v4 link and v5 mask checks in the order and words of polygon's
     loaders (botnav_poly.hpp, 11-10). With nav (and the mask the file was made with), the no-area cells must be exactly
@@ -1546,7 +1821,7 @@ def read(data, nav=None, mask=None, nostand=None, modes=None, dropped=None):
             need(int(cells[rep]) == k, f"area {k}: its representative cell is in another area")
             need(int(per[k]) == ncells, f"area {k}: cell count")
         need(stance <= 3, f"area {k}: stance")
-        need(flags & (0xF8 if version >= 4 else 0xFC) == 0, f"area {k}: flags bits set that version {version} does not have")
+        need(flags & (0xE0 if version >= 4 else 0xFC) == 0, f"area {k}: flags bits set that version {version} does not have")
         if version >= 5:
             need((a[11] | a[12]) & ~full == 0, f"area {k}: a mask bit past the groups")
             need(not (seen_needs and a[12] == 0), f"area {k}: a needs-0 area after a needs area (needs-0 areas come first)")
@@ -1658,7 +1933,21 @@ def read(data, nav=None, mask=None, nostand=None, modes=None, dropped=None):
                     continue            # G1-D: a cell-less area has no cells to be no-stand or standing
                 mine = inl[(cells == k) & live]
                 need(bool(mine.all()) or not bool(mine.any()), f"area {k}: holds no-stand and standing cells")
-                need(bool(a[4] & AREA_NO_STAND) == bool(mine.all()), f"area {k}: its no-stand flag is not its cells'")
+                want_ns = bool(mine.all()) or (((a[4] & AREA_WATER_MASK) >> AREA_WATER_SHIFT) == AREA_WATER_CHEST)
+                need(bool(a[4] & AREA_NO_STAND) == want_ns, f"area {k}: its no-stand flag is not its cells'")
+        if water_tiers is not None:
+            warr, _wsha = load_water_tiers(water_tiers, h[4].hex(), len(cells))
+            live = ~gone
+            for k, a in enumerate(areas):
+                if a[10] == 0:
+                    continue
+                mine_w = warr[(cells == k) & live]
+                uniq_w = np.unique(mine_w)
+                need(len(uniq_w) == 1, f"area {k}: holds cells of multiple water tiers ({uniq_w.tolist()})")
+                got_w = (a[4] & AREA_WATER_MASK) >> AREA_WATER_SHIFT
+                need(got_w == int(uniq_w[0]), f"area {k}: its water tier ({got_w}) is not its cells' ({int(uniq_w[0])})")
+                if got_w == AREA_WATER_CHEST:
+                    need(bool(a[4] & AREA_NO_STAND), f"area {k}: chest-deep water tier 3 missing AREA_NO_STAND")
         if modes is not None and version >= 5:
             mg, mgt, mbb, mnd, _sha = load_modes(modes, h[4].hex(), len(cells))
             need(mg == groups and [tuple(x) for x in mgt] == gametypes, "the groups or gametypes are not the sidecar's")
@@ -1741,21 +2030,85 @@ def _row_mut(S, i, field, value):
     return fn
 
 
+def write_floor_links(floor, out_json, mask=None, max_links=None):
+    """Build floor drop/pane links JSON in-process using polyconvex (replaces retired contlinks.py prototype)."""
+    import polyconvex
+    F0 = polyareas.load(str(floor))
+    clear = None
+    clear_info = None
+    if mask is not None:
+        mj = json.loads(Path(mask).read_text())
+        clear = polyareas.cleared(F0, mj["cells"])
+        clear_info = dict(
+            mask=str(mask),
+            mask_sha256=hashlib.sha256(Path(mask).read_bytes()).hexdigest(),
+            cells=int(clear.sum()),
+            sha256=clear_sha(clear),
+        )
+    B = polyconvex.build_convex(str(floor), borders="shared", clear=clear)
+    ix, iy, z, to, code, cell, n = B["ix"], B["iy"], B["z"], B["to"], B["code"], B["cell"], B["n"]
+    region = np.full(n, -1, dtype=np.int64)
+    for rid, members in enumerate(B["regions"]):
+        region[members] = rid
+    raw = Path(floor).read_bytes()
+    walld = np.frombuffer(raw, dtype=np.uint8, count=64 * n, offset=128).reshape(n, 64)[:, 52:60]
+    links = []
+    for c in range(n):
+        if region[c] < 0:
+            continue
+        for d in range(8):
+            t = int(to[c, d])
+            if t < 0 or region[t] < 0:
+                continue
+            cd = int(code[c, d])
+            is_pane = cd in (5, 6)
+            is_drop = (cd == 4) or (cd == WALKED and (abs(int(ix[t]) - int(ix[c])) > 1 or abs(int(iy[t]) - int(iy[c])) > 1))
+            if not (is_drop or is_pane):
+                continue
+            dx, dy = DIRS[d]
+            u = math.hypot(dx, dy)
+            tk = [float(ix[c] * cell + dx / u * cell / 2.0), float(iy[c] * cell + dy / u * cell / 2.0), float(z[c])]
+            ld = [float(ix[t] * cell), float(iy[t] * cell), float(z[t])]
+            dmg = int(walld[c, d]) if cd == 4 else 0
+            rec = dict(
+                kind="pane" if is_pane else "drop",
+                d=d,
+                heading=round(math.degrees(math.atan2(dy, dx)) % 360.0, 1),
+                from_region=int(region[c]),
+                to_region=int(region[t]),
+                takeoff=[tk, tk],
+                landing=[ld, ld],
+                speed=[30.0, 285.0],
+                damage=[dmg, dmg],
+                members=[[c, d]],
+            )
+            if is_pane:
+                rec["piece"] = int(walld[c, d])
+            links.append(rec)
+            if max_links is not None and len(links) >= max_links:
+                break
+        if max_links is not None and len(links) >= max_links:
+            break
+    Path(out_json).write_text(json.dumps(dict(floor=str(floor), clear=clear_info, links=links)))
+    return len(links)
+
+
+def _selftest_floor_links(floor, out_json, mask=None):
+    return write_floor_links(floor, out_json, mask=mask, max_links=64)
+
+
 def selftest_v34(floor, tmp, v2_ids):
     """v3 and v4 (nav 11-10) on a real floor with a synthetic support mask: written and read back with the floor and
     the mask; then each of polygon's loader refusals made to fire on its own check, from a file that otherwise passes."""
-    import subprocess
     F = polyareas.load(str(floor))
     inner = [k for k in range(0, F["n"], 997) if all(F["to"][k, d] >= 0 and F["code"][k, d] == WALKED for d in range(8))][:40]
     assert len(inner) >= 10, "the floor has too few interior cells for a synthetic mask"
     mp = Path(tmp) / "mask.json"
     mp.write_text(json.dumps(dict(schema="support-mask-v1", floor=hashlib.sha256(floor.read_bytes()).hexdigest(), cells=inner)))
-    lm = Path(tmp) / "links-mask"
-    r = subprocess.run([sys.executable, str(Path(__file__).parent / "contlinks.py"), str(floor), "--out", str(lm), "--mask", str(mp)],
-                       capture_output=True, text=True)
-    assert r.returncode == 0, r.stderr[-400:]
-    d3 = build(str(floor), str(lm) + ".json", version=3, mask=str(mp))
-    d4 = build(str(floor), str(lm) + ".json", version=4, mask=str(mp))
+    lm_json = Path(tmp) / "links-mask.json"
+    _selftest_floor_links(floor, lm_json, mask=mp)
+    d3 = build(str(floor), str(lm_json), version=3, mask=str(mp))
+    d4 = build(str(floor), str(lm_json), version=4, mask=str(mp))
     g3, g4 = read(d3, str(floor), mask=str(mp)), read(d4, str(floor), mask=str(mp))
     want = len(inner) + int(polyareas.cleared(F).sum())
     assert g3["no_area"] == g4["no_area"] == want and g4["version"] == 4, (g3, g4, want)
@@ -1812,7 +2165,9 @@ def selftest_v34(floor, tmp, v2_ids):
         ("read without its mask", lambda: read(d4, str(floor)), "not the floor's cleared cells"),
         ("no-stand in a version 3 file", lambda: read(_retable(d3, table=0, fn=_row_mut(AREA, 0, 4, AREA_NO_STAND))),
          "flags bits set that version 3"),
-        ("area flags bit 3 in a version 4 file", lambda: read(_retable(d4, table=0, fn=_row_mut(AREA, 0, 4, 8))),
+        ("water tier in a version 3 file", lambda: read(_retable(d3, table=0, fn=_row_mut(AREA, 0, 4, 1 << AREA_WATER_SHIFT))),
+         "flags bits set that version 3"),
+        ("area flags bit 5 in a version 4 file", lambda: read(_retable(d4, table=0, fn=_row_mut(AREA, 0, 4, 32))),
          "flags bits set that version 4"),
         ("a walk-off portal made two-way (crossing-portal-no-join)",
          lambda: read(_retable(d4, table=2, fn=_row_mut(PORTAL, drop_i, 8, 0))), "apart where they meet"),
@@ -1830,7 +2185,7 @@ def selftest_v34(floor, tmp, v2_ids):
     block = sorted({at[(int(F["ix"][c0]) + dx, int(F["iy"][c0]) + dy)] for dx in range(6) for dy in range(6)} - set(inner))
     np_ = Path(tmp) / "nostand.json"
     np_.write_text(json.dumps(dict(floor=hashlib.sha256(floor.read_bytes()).hexdigest(), cells=block)))
-    dn = build(str(floor), str(lm) + ".json", version=4, mask=str(mp), nostand=str(np_))
+    dn = build(str(floor), str(lm_json), version=4, mask=str(mp), nostand=str(np_))
     gn = read(dn, str(floor), mask=str(mp), nostand=str(np_))
     hn = HEADER.unpack_from(dn)
     arows = [AREA.unpack_from(dn, HEADER.size + 4 + i * AREA.size) for i in range(hn[7])]
@@ -1952,7 +2307,7 @@ def selftest_v5(floor, tmp, prior_ids):
         return fn
     cases = [
         ("version 6", lambda: read(_retable(d5, version=6)), "this reader reads versions"),
-        ("area flags bit 3", lambda: read(_retable(d5, table=0, fn=_row_mut(AREA5, 0, 4, 8))), "flags bits set that version 5"),
+        ("area flags bit 5", lambda: read(_retable(d5, table=0, fn=_row_mut(AREA5, 0, 4, 32))), "flags bits set that version 5"),
         ("an area mask bit past the groups", lambda: read(_retable(d5, table=0, fn=_row_mut(AREA5, 0, 11, 4))), "a mask bit past the groups"),
         ("a needs area before a needs-0 area", lambda: read(_retable(d5, table=0, fn=_row_mut(AREA5, 0, 12, 2))), "needs-0 areas come first"),
         ("link flags bit 6", lambda: read(_retable(d5, table=3, fn=_row_mut(LINK5, 0, 23, 64))), "flags bits 6-7"),
@@ -2105,15 +2460,19 @@ def selftest_centre_gate():
 
 
 def selftest():
-    import subprocess
     import tempfile
     import os
-    floor = Path(os.environ.get("BWR_TEST_RUST_NAV", "mp_rust.nav"))
+    env_floor = os.environ.get("BWR_TEST_RUST_NAV")
+    floor = Path(env_floor if env_floor else "mp_rust.nav")
+    if not floor.is_file():
+        if env_floor:
+            raise FileNotFoundError(f"BWR_TEST_RUST_NAV not found: {floor}")
+        print(f"areafile selftest: real-floor test skipped (set BWR_TEST_RUST_NAV to a .nav file or place {floor} in CWD)")
+        return
     with tempfile.TemporaryDirectory() as tmp:
-        lj = Path(tmp) / "links"
-        r = subprocess.run([sys.executable, str(Path(__file__).parent / "contlinks.py"), str(floor), "--out", str(lj)], capture_output=True, text=True)
-        assert r.returncode == 0, r.stderr[-400:]
-        data = build(str(floor), str(lj) + ".json")
+        lj_json = Path(tmp) / "links.json"
+        _selftest_floor_links(floor, lj_json)
+        data = build(str(floor), str(lj_json))
         got = read(data, str(floor))
         assert got["counts"]["cells"] > 0 and got["counts"]["links"] > 0 and got["counts"]["portals"] > 0, got
         print(selftest_cellless(data, floor))
@@ -2127,18 +2486,20 @@ def selftest():
             except ValueError:
                 pass
         assert not bad, f"accepted: {bad}"
-        # the convex builder too (polyconvex.py; nav 11-09): written and read back, so a broken import or a portal the
-        # reader refuses is caught here, not by the first bake that uses it
-        cgot = read(build(str(floor), str(lj) + ".json", builder="convex"), str(floor))
-        sgot = read(build(str(floor), str(lj) + ".json", builder="shared"), str(floor))
+        # Retired 'rect' and unknown builders MUST fail closed (WS-A.2)!
+        for bad_b in ("rect", "unknown_builder"):
+            try:
+                build(str(floor), str(lj_json), builder=bad_b)
+                raise AssertionError(f"accepted retired/unknown builder={bad_b!r}")
+            except ValueError:
+                pass
+        # Default builder MUST be 'shared', and 'convex' stays distinct & readable
+        cgot = read(build(str(floor), str(lj_json), builder="convex"), str(floor))
+        sgot = read(build(str(floor), str(lj_json), builder="shared"), str(floor))
         for k in (cgot, sgot):
             assert k["counts"]["areas"] > 0 and k["counts"]["portals"] > 0 and k["counts"]["cells"] == got["counts"]["cells"], k
-        # the bake id names the builder (nav 11-09): rect keeps the id it always had, convex and shared get their own
-        rect_id = hashlib.sha256(hashlib.sha256(floor.read_bytes()).digest() +
-                                 hashlib.sha256(Path(str(lj) + ".json").read_bytes()).digest() + b"\0" * 32 +
-                                 BUILDER.encode()).hexdigest()
-        assert got["bake_id"] == rect_id, ("the rect bake id moved", got["bake_id"], rect_id)
-        assert len({got["bake_id"], cgot["bake_id"], sgot["bake_id"]}) == 3, "two builders share a bake id"
+        assert got["bake_id"] == sgot["bake_id"], ("default builder must be shared", got["bake_id"], sgot["bake_id"])
+        assert cgot["bake_id"] != sgot["bake_id"], "convex and shared builders share a bake id"
         # the stance split (spec): a made sidecar with an 8 x 8 block of prone (3) cells, the rest stand (1):
         # every area holds one class and is labelled by it (the block's cells in prone areas, every other cell in a
         # stand one), its own bake id; a sidecar of another floor, and one a cell short, are refused
@@ -2151,7 +2512,7 @@ def selftest():
         fsha = hashlib.sha256(floor.read_bytes()).hexdigest()
         sp_ = Path(tmp) / "stance.json"
         sp_.write_text(json.dumps({"schema": "n1d-cell-stance-v1", "floor": fsha, "class": cls_s}))
-        ds = build(str(floor), str(lj) + ".json", builder="shared", stance=str(sp_))
+        ds = build(str(floor), str(lj_json), builder="shared", stance=str(sp_))
         gs_ = read(ds, str(floor))
         v_ = struct.unpack_from("<I", ds, 4)[0]          # 2: the cells table is the file's last
         Hs_, As_ = header_struct(v_), area_struct(v_)
@@ -2165,30 +2526,30 @@ def selftest():
                            ("a cell short", {"schema": "n1d-cell-stance-v1", "floor": fsha, "class": cls_s[:-1]})):
             sp_.write_text(json.dumps(side))
             try:
-                build(str(floor), str(lj) + ".json", builder="shared", stance=str(sp_))
+                build(str(floor), str(lj_json), builder="shared", stance=str(sp_))
                 raise AssertionError(f"accepted: a stance sidecar of {what}")
             except ValueError:
                 pass
         # the flatness cap (nav 11-09, area-flatness-split): every area within the cap, every cell kept, its own bake id;
         # and a builder that ignores the parts (every cell one part) is refused, so the cap check can fail
-        capped = build(str(floor), str(lj) + ".json", dev_cap=4.0)
+        capped = build(str(floor), str(lj_json), dev_cap=4.0)
         kgot = read(capped, str(floor))
         kh = HEADER.unpack_from(capped, 0)
         worst = max(AREA.unpack_from(capped, HEADER.size + 4 + i * AREA.size)[9] for i in range(kh[7]))
         assert worst <= 4.01 and kgot["counts"]["cells"] == got["counts"]["cells"], (worst, kgot["counts"])
-        assert kgot["bake_id"] not in (got["bake_id"], cgot["bake_id"], sgot["bake_id"]), "the cap shares a bake id"
+        assert kgot["bake_id"] not in (cgot["bake_id"], sgot["bake_id"]), "the cap shares a bake id"
         real = polyareas.flat_parts
         polyareas.flat_parts = lambda F, regions, cap: np.zeros(F["n"], dtype=np.int64)
         try:
-            build(str(floor), str(lj) + ".json", dev_cap=4.0)
+            build(str(floor), str(lj_json), dev_cap=4.0)
             refused = False
         except ValueError:
             refused = True
         finally:
             polyareas.flat_parts = real
         assert refused, "a file whose areas break the cap was written: the cap check cannot fail"
-        g3, g4, nref = selftest_v34(floor, tmp, (got["bake_id"], cgot["bake_id"], sgot["bake_id"], kgot["bake_id"]))
-        g5, gs, nref5, dropped5, hop202 = selftest_v5(floor, tmp, (got["bake_id"], cgot["bake_id"], sgot["bake_id"],
+        g3, g4, nref = selftest_v34(floor, tmp, (cgot["bake_id"], sgot["bake_id"], kgot["bake_id"]))
+        g5, gs, nref5, dropped5, hop202 = selftest_v5(floor, tmp, (cgot["bake_id"], sgot["bake_id"],
                                                                    kgot["bake_id"], g3["bake_id"], g4["bake_id"]))
         print(f"areafile selftest: Rust v7 written and read back as version {got['version']} ({got['counts']}); a flipped "
               f"cell byte, a flipped header byte, a cut table and a version-1 header are each refused; the convex "
@@ -2815,14 +3176,92 @@ def selftest_strict18():
             f"forbidden uphill (lower->upper) must NOT be resurrected by two-way promotion: {[(p[0],p[1],p[8]) for p in po3]}"
         )
 
-        print("areafile selftest_strict18 PASS (STEP=32 legacy intact, internal ridge split, +17/-17 chain rejected, 35u drop kept, one-way promo gated + forbid_joins no-resurrection, mask roundtrip OK)")
+        # 5. Step 1.2 KB (mp_afghan a5123->a5142 pattern): narrow uphill wall with all cardinals forbidden
+        #    and ONE surviving corner diagonal MUST NOT resurrect a portal a_lo -> a_hi; ramp a_lo -> a_ramp -> a_hi stays intact!
+        cells_d = [
+            (0, 0, 12.0), (1, 0, 12.0), (0, 1, 12.0), (1, 1, 12.0), (0, 2, 12.0), (1, 2, 12.0),  # upper wall (z=12)
+            (2, 0, 0.0),  (3, 0, 0.0),  (2, 1, 0.0),  (3, 1, 0.0),                                # lower floor (z=0)
+            (2, 2, 6.0),  (3, 2, 6.0),                                                            # adjacent walkable ramp (z=6)
+        ]
+        at_d = {(ix, iy): k for k, (ix, iy, _z) in enumerate(cells_d)}
+        nav_dc = tp / "forbid_diag_corner.nav"
+        _write_synthetic_nav(nav_dc, cells_d)
+        # Forbid all cardinal uphill edges (2,0)->(1,0), (2,1)->(1,1) AND lower diagonals EXCEPT ONE corner diagonal (2,1)->(1,2)!
+        forbid_dc = [
+            [at_d[(2, 0)], at_d[(1, 0)]],
+            [at_d[(2, 1)], at_d[(1, 1)]],
+            [at_d[(2, 0)], at_d[(1, 1)]],
+            [at_d[(2, 1)], at_d[(1, 0)]],
+        ]
+        bna_dc = build(str(nav_dc), None, builder="shared", version=3, v1=True, strict18=True, forbid_joins=forbid_dc)
+        assert getattr(build, "forbid_diag_suppressed", 0) >= 1, "expected narrow uphill corner-sliver portal suppression"
+        h_dc = HEADER.unpack_from(bna_dc, 0)
+        n_ar4, n_vt4, n_po4, n_lk4, n_mb4, n_cl4 = h_dc[7:13]
+        off4 = HEADER.size + 4
+        po_off4 = off4 + n_ar4 * AREA.size + n_vt4 * VERT.size
+        cl_off4 = po_off4 + n_po4 * PORTAL.size + n_lk4 * LINK.size + n_mb4 * MEMBER.size
+        ca4 = [CELL.unpack_from(bna_dc, cl_off4 + c * CELL.size)[3] for c in range(n_cl4)]
+        po4 = [PORTAL.unpack_from(bna_dc, po_off4 + i * PORTAL.size) for i in range(n_po4)]
+        a_hi4, a_lo4, a_rmp4 = ca4[at_d[(1, 0)]], ca4[at_d[(2, 0)]], ca4[at_d[(2, 2)]]
+        assert not any(p[0] == a_lo4 and p[1] == a_hi4 for p in po4), "single corner diagonal resurrected forbidden wall!"
+        assert any(p[0] == a_lo4 and p[1] == a_rmp4 for p in po4) and any(p[0] == a_rmp4 and p[1] == a_hi4 for p in po4), (
+            "walkable ramp path a_lo -> a_ramp -> a_hi must stay connected!"
+        )
+        # Also verify the pipeline.py path where steep_walk_audit already demoted cardinal uphill edges to WALL(2)
+        # inside .nav and areafile.build() is called with forbid_joins=None, strict_forbid_twoway=True!
+        import steep_walk_audit as _swa
+        nav_dc_dem = tp / "diag_corner_demoted.nav"
+        nav_dc_dem.write_bytes(nav_dc.read_bytes())
+        _swa.demote_nav_forbid_joins(nav_dc_dem, forbid_dc)
+        bna_dc2 = build(str(nav_dc_dem), None, builder="shared", version=3, v1=True, strict18=True, strict_forbid_twoway=True)
+        assert getattr(build, "forbid_diag_suppressed", 0) >= 1, "expected suppression on already-demoted .nav!"
+        h_dc2 = HEADER.unpack_from(bna_dc2, 0)
+        n_ar4b, n_vt4b, n_po4b, n_lk4b, n_mb4b, n_cl4b = h_dc2[7:13]
+        off4b = HEADER.size + 4
+        po_off4b = off4b + n_ar4b * AREA.size + n_vt4b * VERT.size
+        cl_off4b = po_off4b + n_po4b * PORTAL.size + n_lk4b * LINK.size + n_mb4b * MEMBER.size
+        ca4b = [CELL.unpack_from(bna_dc2, cl_off4b + c * CELL.size)[3] for c in range(n_cl4b)]
+        po4b = [PORTAL.unpack_from(bna_dc2, po_off4b + i * PORTAL.size) for i in range(n_po4b)]
+        assert not any(p[0] == ca4b[at_d[(2, 0)]] and p[1] == ca4b[at_d[(1, 0)]] for p in po4b), (
+            "already-demoted .nav corner diagonal resurrected forbidden wall!"
+        )
+
+        # 6. Step 1.2 KG (mp_overwatch a514->a510 Rev 3 guardrail): broad parallel sloped-ramp seam (>=6 uphill
+        #    cardinals forbidden, >=5 downhill diagonals surviving across >32u seam) MUST BE PRESERVED!
+        cells_ov = []
+        for iy in range(7):
+            z_lo = float(iy) * 6.0          # ramp A rising N at 6u/cell
+            z_hi = z_lo + 10.0              # parallel ramp B +10u higher at same iy (so NE diag to iy-1 is +4u, SE diag to iy-1 is -4u!)
+            cells_ov.append((0, iy, z_lo))
+            cells_ov.append((1, iy, z_lo))
+            cells_ov.append((2, iy, z_hi))
+            cells_ov.append((3, iy, z_hi))
+        at_ov = {(ix, iy): k for k, (ix, iy, _z) in enumerate(cells_ov)}
+        nav_ov = tp / "overwatch_parallel_ramps.nav"
+        _write_synthetic_nav(nav_ov, cells_ov)
+        # Forbid all 7 cardinal uphill edges (1, iy) -> (2, iy) (dz=+10u), leaving 6 downhill/gentle diagonals (1, iy) -> (2, iy-1) intact!
+        forbid_ov = [[at_ov[(1, iy)], at_ov[(2, iy)]] for iy in range(7)]
+        bna_ov = build(str(nav_ov), None, builder="shared", version=3, v1=True, strict18=True, forbid_joins=forbid_ov)
+        h_ov = HEADER.unpack_from(bna_ov, 0)
+        n_ar5, n_vt5, n_po5, n_lk5, n_mb5, n_cl5 = h_ov[7:13]
+        off5 = HEADER.size + 4
+        po_off5 = off5 + n_ar5 * AREA.size + n_vt5 * VERT.size
+        cl_off5 = po_off5 + n_po5 * PORTAL.size + n_lk5 * LINK.size + n_mb5 * MEMBER.size
+        ca5 = [CELL.unpack_from(bna_ov, cl_off5 + c * CELL.size)[3] for c in range(n_cl5)]
+        po5 = [PORTAL.unpack_from(bna_ov, po_off5 + i * PORTAL.size) for i in range(n_po5)]
+        a_ov_lo, a_ov_hi = ca5[at_ov[(1, 3)]], ca5[at_ov[(2, 3)]]
+        assert any(p[0] == a_ov_lo and p[1] == a_ov_hi for p in po5), (
+            "broad parallel sloped-ramp seam (mp_overwatch a514->a510 pattern) MUST be preserved!"
+        )
+
+        print("areafile selftest_strict18 PASS (STEP=32 legacy intact, internal ridge split, +17/-17 chain rejected, 35u drop kept, one-way promo gated + forbid_joins no-resurrection + narrow-corner diag suppression KB & parallel-ramp KG, mask roundtrip OK)")
 
 
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     if cmd == "write":
         ap = argparse.ArgumentParser(); ap.add_argument("cmd"); ap.add_argument("nav"); ap.add_argument("out"); ap.add_argument("--links")
-        ap.add_argument("--builder", default="rect", choices=("rect", "convex", "shared"))
+        ap.add_argument("--builder", default="shared", choices=("shared", "convex"))
         ap.add_argument("--dev-cap", type=float, default=None)
         ap.add_argument("--version", type=int, default=VERSION, choices=VERSIONS)
         ap.add_argument("--mask", help="a support mask on this floor (v3 on): its cells take the no-area sentinel")
@@ -2831,6 +3270,7 @@ if __name__ == "__main__":
         ap.add_argument("--typed", help="v4 on: typedlinks.py (source=1, with --asset) or v1_moves.py (source=2, no --asset)")
         ap.add_argument("--asset", help="the merged .blg1 the typed links come from: its sha256 goes into the header")
         ap.add_argument("--nostand", help="v4 on: the no-stand cell list on this floor")
+        ap.add_argument("--water-tiers", dest="water_tiers", help="v4 on: bna-water-tiers-v1 JSON sidecar for 2-bit water-depth tier flags")
         ap.add_argument("--stance", help="cellstance.py's sidecar on this floor: areas split by each cell's own stance "
                                          "class, labels exact (spec)")
         ap.add_argument("--exact-edges", help="B's edges file on this floor: wall borders on the exact floor edges (N1d)")
@@ -2850,9 +3290,7 @@ if __name__ == "__main__":
         a = ap.parse_args()
         if a.v1:
             if a.version < 3:
-                a.version = 4 if (a.typed or a.nostand) else 3
-            if a.builder == "rect":
-                a.builder = "shared"
+                a.version = 4 if (a.typed or a.nostand or a.water_tiers) else 3
         if a.subset and a.version != 5:
             sys.exit("--subset needs --version 5")
         if a.asset and not a.typed:
@@ -2865,7 +3303,8 @@ if __name__ == "__main__":
         data = build(a.nav, a.links, asset_sha=asha, builder=a.builder, dev_cap=a.dev_cap, version=a.version, mask=a.mask,
                      nostand=a.nostand, typed=a.typed, modes=a.modes if a.version >= 5 else None, stance=a.stance,
                      exact_edges=a.exact_edges, exact_mode=a.exact_mode, wallfit=a.wallfit, mid_why=a.mid_why,
-                     v1=a.v1, anchors=a.anchors, corners=a.corners, strict18=a.strict18, forbid_joins=a.forbid_joins)
+                     v1=a.v1, anchors=a.anchors, corners=a.corners, strict18=a.strict18, forbid_joins=a.forbid_joins,
+                     water_tiers=a.water_tiers)
         Path(a.out).write_bytes(data)
         read_mask = a.mask
         if a.v1 and build.v1_extra_clear is not None:
@@ -2879,7 +3318,8 @@ if __name__ == "__main__":
             print(f"stance split: {len(exc)} inside walked steps whose walld differs from their area's class, by "
                   f"(diagonal, walld, class) {dict(collections.Counter((e[2] % 2 == 1, e[3], e[4]) for e in exc))}; "
                   f"first {exc[:5]}")
-        got = read(data, a.nav, mask=read_mask, nostand=a.nostand, modes=a.modes if a.version >= 5 else None)
+        got = read(data, a.nav, mask=read_mask, nostand=a.nostand, modes=a.modes if a.version >= 5 else None,
+                   water_tiers=a.water_tiers)
         if a.version >= 4:
             # the evidence sidecar (Design 5, A5): per link its source and what proves it; a floor join's link is proved
             # by its member joins (cell, d) of the floor named by the header's floor sha; v5 adds where each link's
@@ -2914,6 +3354,12 @@ if __name__ == "__main__":
                                           floor_sha=got["floor_sha"], cells=cells_, dropped=dropped_)) + "\n",
                           encoding="utf8", newline="\n")
             print(f"{a.subset}: version 4 subset, {gs['counts']}, dropped {dropped_}; its cleared cells in {sc}")
+    elif cmd == "floor-links":
+        ap = argparse.ArgumentParser(); ap.add_argument("cmd"); ap.add_argument("nav"); ap.add_argument("out")
+        ap.add_argument("--mask")
+        a = ap.parse_args()
+        nlinks = write_floor_links(a.nav, a.out, mask=a.mask)
+        print(f"{a.out}: {nlinks} floor links")
     elif cmd == "read":
         ap = argparse.ArgumentParser(); ap.add_argument("cmd"); ap.add_argument("bna"); ap.add_argument("nav", nargs="?")
         ap.add_argument("--mask"); ap.add_argument("--modes", help="v5: the mode sidecar it was built with")
@@ -2921,7 +3367,7 @@ if __name__ == "__main__":
         a = ap.parse_args()
         dc = json.loads(Path(a.dropped).read_text())["cells"] if a.dropped else None
         print(read(Path(a.bna).read_bytes(), a.nav, mask=a.mask, modes=a.modes, dropped=dc))
-    elif cmd == "selftest":
+    elif cmd in ("selftest", "--selftest"):
         selftest_centre_gate()
         selftest_v1()
         selftest_strict18()

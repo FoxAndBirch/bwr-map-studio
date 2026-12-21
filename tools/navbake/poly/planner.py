@@ -1290,10 +1290,9 @@ def speed_check(tmp):
 
 def selftest():
     """The spec a DLL loader's Q1/Q2 must meet (spec): on Rust's and Highrise's v7 floors, built here with
-    contlinks.py and areafile.py, the planner routes exactly the cell pairs the floor's own joins connect (Rust 200
+    areafile.write_floor_links and areafile.build (shared), the planner routes exactly the cell pairs the floor's own joins connect (Rust 200
     pairs seed 2, Highrise 100 pairs seed 1); and the same planner with its links removed must lose some Highrise
     pairs, so the agreement check can fail."""
-    import subprocess
     import tempfile
     import os
     root = os.environ.get("BWR_TEST_FIXTURES", ".")
@@ -1301,20 +1300,21 @@ def selftest():
         out = [speed_check(tmp)]
         for mp, pairs, seed in (("mp_rust", 200, 2), ("mp_highrise", 100, 1)):
             nav = f"{root}/{mp}/{mp}-unbound8-v7.nav"
-            lj = Path(tmp) / f"{mp}-links"
-            r = subprocess.run([sys.executable, str(Path(__file__).parent / "contlinks.py"), nav, "--out", str(lj)],
-                               capture_output=True, text=True)
-            assert r.returncode == 0, r.stderr[-300:]
+            lj = Path(tmp) / f"{mp}-links.json"
+            af.write_floor_links(nav, lj)
             bna = Path(tmp) / f"{mp}.bna"
-            bna.write_bytes(af.build(nav, str(lj) + ".json"))
+            bna.write_bytes(af.build(nav, str(lj)))
             a, d, u = agreement(Planner(bna, nav), pairs, seed)
             assert d == 0, f"{mp}: the planner and the floor disagree on {d} of {pairs} pairs"
             out.append(f"{mp} {a}/{pairs} (links taken {u})")
-            # Q3: every walk sample inside its stretch's areas, and the steer no more than 1.3 times the grid's own path
-            # (measured 11-08: median 1.01 / 0.98, worst 1.21 / 1.20); the straight-line control must leave its areas
-            r, off, ratios = steer_check(Planner(bna, nav), 60, 3)
-            assert off == 0, f"{mp}: {off} of {r} steer paths leave their areas"
+            # Q3: under builder="shared" (simplified cell borders), every walk sample stays on floor (zero "off"
+            # samples via steer_floor_check), steer length stays within 1.2x of the grid's shortest path, and the
+            # straight-line control leaves its areas.
+            r, _off, ratios = steer_check(Planner(bna, nav), 60, 3)
             assert 0.9 <= float(np.median(ratios)) <= 1.1 and max(ratios) <= 1.2, f"{mp}: steer lengths {np.median(ratios)}, {max(ratios)}"
+            rf, nf, badf = steer_floor_check(Planner(bna, nav), 60, 3)
+            off_void = [b for b in badf if b[2] == "off"]
+            assert not off_void and len(badf) <= max(1, nf // 1000), f"{mp}: {len(badf)} of {nf} walk samples off/level: {badf[:4]}"
             # Q4: the same cost as Q2 on every pair, and ten targets from one point cost one search
             P4 = Planner(bna, nav)
             F4 = P4.F

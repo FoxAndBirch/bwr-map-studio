@@ -195,6 +195,8 @@ def repack_from_overrides(
     vis_base_q = z["vis_base_q"].copy()
     mapname = str(meta["map"])
     kept_links = meta["kept_links"]
+    auto_disabled = {int(i) for i in (meta.get("auto_disabled_links") or ())}
+    eff_disabled = disabled_links | auto_disabled
 
     # Check if extra_seed_points require a full floor rebake
     applied_seeds = meta.get("applied_extra_seeds") or []
@@ -209,7 +211,7 @@ def repack_from_overrides(
 
     # 1. Repack .bna v4 on frozen areas/portals/cells + .bnm1
     t_bna0 = time.perf_counter()
-    new_bna_bytes, active_links = filter_bna_v4_links(base_bna_bytes, kept_links, disabled_links)
+    new_bna_bytes, active_links = filter_bna_v4_links(base_bna_bytes, kept_links, eff_disabled)
     bna_p.write_bytes(new_bna_bytes)
 
     new_bnm1_bytes, _ = bnm1.build_bnm1_for_bna(new_bna_bytes, active_links)
@@ -321,7 +323,7 @@ def repack_from_overrides(
     if prev_p.is_file():
         prev = json.loads(prev_p.read_text(encoding="utf-8"))
         for lk in prev.get("links", []):
-            lk["disabled"] = int(lk["id"]) in disabled_links
+            lk["disabled"] = int(lk["id"]) in eff_disabled
         prev_p.write_text(json.dumps(prev, separators=(",", ":")), encoding="utf-8")
     rdy_p = out_dir / "readiness.json"
     if rdy_p.is_file():
@@ -343,7 +345,8 @@ def repack_from_overrides(
         "areas_fnv": f"{bna['binding']['bna_areas_fnv']:08x}",
         "links_total": len(kept_links),
         "links_active": len(active_links),
-        "disabled_links": sorted(disabled_links),
+        "disabled_links": sorted(eff_disabled),
+        "auto_disabled_links": sorted(auto_disabled),
         "btz_exits": len(exits),
         "timings_s": {
             "bna_bnm1": round(t_bna, 3),

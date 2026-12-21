@@ -710,6 +710,28 @@ def _propose_ladders(
     return cands
 
 
+def _ladder_descend_cmd(latched: bool, cur_z: float, zmin: float) -> tuple[int, float]:
+    """Return (fwd, pitch) for reactive PMF_LADDER descent matching v2_layer1.run_reactive_ladder_descend."""
+    if not latched:
+        return -64, 0.0
+    if cur_z <= zmin + 10.0:
+        return -127, 0.0
+    return 127, 60.0
+
+
+def _ladder_descend_landing_ok(src: tuple[float, float, float], land: tuple[float, float, float], zmin: float) -> bool:
+    """Verify ladder-descend landed safely near the ladder foot (rejects wide off-face drifts)."""
+    sx, sy, sz = float(src[0]), float(src[1]), float(src[2])
+    ox, oy, oz = float(land[0]), float(land[1]), float(land[2])
+    if (sz - oz) < 36.0:
+        return False
+    if abs(oz - float(zmin)) > 48.0:
+        return False
+    if math.hypot(ox - sx, oy - sy) > 80.0:
+        return False
+    return True
+
+
 def _verify_worker(
     w: pdw.PureDB3World,
     s1host_exe: Path | None,
@@ -850,33 +872,47 @@ def _verify_worker(
                 })
 
             elif kind == "ladder-descend":
-                # Step off top edge onto ladder, then look down & climb down cleanly (0 HP)
-                wk.init_state((sx, sy, sz + 1.0), yaw=yaw, pitch=45.0)
-                cmds = [(50, 127, 0, 0, (45.0, yaw, 0.0))] * 16 + [(50, -127, 0, 0, (0.0, (yaw + 180.0) % 360.0, 0.0))] * 84
-                _h, steps = wk.step_batch(cmds, return_all=True)
-                if not steps:
-                    continue
-                saw_ladder = False
+                # Reactive PMF_LADDER descent (matches v2_layer1.run_reactive_ladder_descend):
+                # face into ladder/roof (-nh = climb_yaw), walk slowly backwards onto edge until
+                # PMF_LADDER latches, climb down looking down (pitch=60, fwd=+127), then step off
+                # cleanly near zmin with 0 HP fall damage and landing near the ladder foot.
+                into_yaw = (float(yaw) + 180.0) % 360.0
+                zmin = float(cand.get("zmin", sz - 36.0))
+                wk.init_state((sx, sy, sz + 1.0), yaw=into_yaw, pitch=0.0)
+                latched = False
+                steps: list[dict[str, Any]] = []
                 land_st = None
                 land_idx = None
-                for i, st in enumerate(steps):
+                cur_z = sz
+                for i in range(200):
+                    if not latched and i >= 24:
+                        break
+                    fw, pt = _ladder_descend_cmd(latched, cur_z, zmin)
+                    _h, recs = wk.step_batch([(50, fw, 0, 0, (pt, into_yaw, 0.0))], return_all=True)
+                    if not recs:
+                        break
+                    st = recs[0]
+                    steps.append(st)
                     ox, oy, oz = st["origin"]
+                    cur_z = oz
+                    if not hazards.is_safe_point((ox, oy, oz)):
+                        land_st = None
+                        break
                     on_lad = (int(st["pm_flags"]) & PMF_LADDER) != 0
-                    if on_lad:
-                        saw_ladder = True
-                    if saw_ladder and (not on_lad) and st["ground_entity"] != ENTITYNUM_NONE and (sz - oz) >= 36.0:
-                        ci = _snap_nav(nav, ox, oy, oz, r_cells=3, dz_tol=28.0)
-                        if ci is not None and ci != cand["src_idx"] and (sz - float(zs[ci])) >= 36.0:
-                            land_st = (i, st)
-                            land_idx = ci
-                            break
+                    if on_lad and not latched:
+                        latched = True
+                    elif latched and (not on_lad) and st["ground_entity"] != ENTITYNUM_NONE and (sz - oz) >= 36.0:
+                        if _ladder_descend_landing_ok((sx, sy, sz), (ox, oy, oz), zmin):
+                            ci = _snap_nav(nav, ox, oy, oz, r_cells=3, dz_tol=28.0)
+                            if ci is not None and ci != cand["src_idx"] and (sz - float(zs[ci])) >= 36.0:
+                                land_st = (i, st)
+                                land_idx = ci
+                        break
                 if land_st is None or land_idx is None:
                     continue
                 tick_i, _st = land_st
-                seg = steps[: tick_i + 2]
+                seg = steps[: tick_i + 1]
                 if _extract_fall_damage_hp(seg) > 0:
-                    continue
-                if any(not hazards.is_safe_point(st["origin"]) for st in seg):
                     continue
                 lx, ly, lz = float(xs[land_idx]), float(ys[land_idx]), float(zs[land_idx])
                 passed.append({
@@ -1532,12 +1568,25 @@ def selftest() -> int:
         f"KG8 noglass filter must keep glass-sill drop and reject solid-wall drop: rej={rej_ng} kept={kept_ng}",
     )
 
+    # KG9 + KB12: reactive ladder-descend state machine & foot-proximity bounds
+    check(_ladder_descend_cmd(False, 319.1, 90.0) == (-64, 0.0), "KG9a unlatched backs slowly onto ladder")
+    check(_ladder_descend_cmd(True, 200.0, 90.0) == (127, 60.0), "KG9b latched climbs down looking down")
+    check(_ladder_descend_cmd(True, 98.0, 90.0) == (-127, 0.0), "KG9c near zmin steps cleanly off foot")
+    check(
+        _ladder_descend_landing_ok((800.0, -968.0, 319.1), (766.2, -968.0, 87.1), 90.0),
+        "KG9d mp_crash roof ladder descent (dxy=33.8u, z=87.1 near zmin=90) passes",
+    )
+    check(
+        not _ladder_descend_landing_ok((-328.0, -32.0, 264.1), (-318.4, -312.3, 46.0), 58.0),
+        "KB12 wide off-face drift (dxy=280u) must be rejected",
+    )
+
     if fails:
         print("mapstudio layer1_bake selftest FAIL:")
         for f in fails:
             print("  -", f)
         return 1
-    print("mapstudio layer1_bake selftest PASS: k=3 mantle 15u solid-brush/hull landing-clearance + k=1 drop z+18..70 wall-pierce clearance KG+KB OK")
+    print("mapstudio layer1_bake selftest PASS: k=3 mantle 15u solid-brush/hull landing-clearance + k=1 drop z+18..70 wall-pierce clearance + reactive ladder-descend KG+KB OK")
     return 0
 
 

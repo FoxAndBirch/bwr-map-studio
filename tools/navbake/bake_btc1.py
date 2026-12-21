@@ -1685,22 +1685,53 @@ def vantage_trace_rays(
     first_glass_dist = np.full(n, -1.0, dtype=np.float32)
     hit_bulletproof = np.zeros(n, dtype=bool)
     hit_bvo = np.zeros(n, dtype=bool)
+    fault_rays = 0
     if n == 0:
         return dict(clear=clear, crossed_glass=crossed_glass, first_glass_dist=first_glass_dist,
-                    hit_bulletproof=hit_bulletproof, hit_bvo=hit_bvo)
+                    hit_bulletproof=hit_bulletproof, hit_bvo=hit_bvo, fault_rays=0)
+
+    def _check_access_faults(st_arr: np.ndarray, total_n: int, label: str) -> np.ndarray:
+        nonlocal fault_rays
+        bad_mask = st_arr != 0
+        if not bad_mask.any():
+            return bad_mask
+        non_access = bad_mask & (st_arr != 1)
+        if non_access.any():
+            codes = sorted({int(c) for c in np.unique(st_arr[non_access])})
+            raise RuntimeError(
+                f"vantage_trace_rays {label} non-access-fault status {codes} on "
+                f"{int(non_access.sum())}/{total_n} rays"
+            )
+        bad_n = int(bad_mask.sum())
+        max_allow = int(0.01 * total_n)  # strict <=1%, 0 tolerated when total_n < 100
+        if bad_n > max_allow:
+            raise RuntimeError(
+                f"vantage_trace_rays {label} access fault (st=1) on {bad_n}/{total_n} rays "
+                f"(exceeds 1% cap {max_allow})"
+            )
+        fault_rays += bad_n
+        print(
+            f"[warn] vantage_trace_rays {label}: {bad_n}/{total_n} st=1 access-fault rays treated as blocked",
+            file=sys.stderr,
+        )
+        return bad_mask
 
     st_s, sight_hit = ts.sight_trace(w, a, b, mask=ts.SIGHT_MASK, workers=workers)
-    if (st_s != 0).any():
-        raise RuntimeError(f"vantage_trace_rays sight_trace failed on {int((st_s != 0).sum())}/{n} rays")
+    bad_s = _check_access_faults(st_s, n, "sight_trace")
+    if bad_s.any():
+        sight_hit = np.array(sight_hit, copy=True)
+        sight_hit[bad_s] = 1  # fail-closed: treat st=1 access faults as blocked
 
     idx = np.flatnonzero(sight_hit == 0)
     if len(idx) == 0:
         return dict(clear=clear, crossed_glass=crossed_glass, first_glass_dist=first_glass_dist,
-                    hit_bulletproof=hit_bulletproof, hit_bvo=hit_bvo)
+                    hit_bulletproof=hit_bulletproof, hit_bvo=hit_bvo, fault_rays=int(fault_rays))
 
     st_b, cur_raw = ts.bullet_trace(w, a[idx], b[idx], mask=ts.BULLET_FOLIAGE_MASK, workers=workers)
-    if (st_b != 0).any():
-        raise RuntimeError(f"vantage_trace_rays bullet_trace failed on {int((st_b != 0).sum())}/{len(idx)} rays")
+    bad_b = _check_access_faults(st_b, len(idx), "bullet_trace")
+    if bad_b.any():
+        cur_raw = np.array(cur_raw, copy=True)
+        cur_raw[bad_b] = 0  # fail-closed: frac=0.0 -> solid blocked
 
     m = len(idx)
     a_sub = a[idx].astype(np.float64)
@@ -1760,8 +1791,10 @@ def vantage_trace_rays(
         u = done[go] / ray_len[go]
         frm = (a_sub[go] + delta[go] * u[:, None]).astype(np.float32)
         st_k, raw_k = ts.bullet_trace(w, frm, b[idx[go]], mask=ts.BULLET_FOLIAGE_MASK, workers=workers)
-        if (st_k != 0).any():
-            raise RuntimeError(f"vantage_trace_rays step {_step + 1} bullet_trace failed")
+        bad_k = _check_access_faults(st_k, len(go), f"step {_step + 1} bullet_trace")
+        if bad_k.any():
+            raw_k = np.array(raw_k, copy=True)
+            raw_k[bad_k] = 0  # fail-closed: frac=0.0 -> solid blocked
         cur_raw[go] = raw_k
 
     # Final check on remaining rays: clear ONLY if full segment finished without hitting solid or bulletproof glass!
@@ -1812,7 +1845,7 @@ def vantage_trace_rays(
     first_glass_dist[idx] = sub_gdist
     hit_bulletproof[idx] = blocked_bp
     return dict(clear=clear, crossed_glass=crossed_glass, first_glass_dist=first_glass_dist,
-                hit_bulletproof=hit_bulletproof, hit_bvo=hit_bvo)
+                hit_bulletproof=hit_bulletproof, hit_bvo=hit_bvo, fault_rays=int(fault_rays))
 
 
 def _poly_min_width_and_axes(pts: np.ndarray) -> Tuple[float, Tuple[float, float], Tuple[float, float]]:
@@ -2456,6 +2489,7 @@ def bake_vantages(
         "rejected_explosive": exp_rej,
         "rejected_bulletproof_glass": 0,
         "rejected_muzzle_sill_52u": 0,
+        "fault_rays": 0,
         "rejected_bvo_obb": 0,
         "surviving_after_outward_screen": 0,
         "raw_vantages_before_dedup": 0,
@@ -2655,6 +2689,7 @@ def bake_vantages(
         np.vstack([np.array(p2_eye_e, np.float32), np.array(p2_muz_e, np.float32)]),
         bvo_hard=bvo_hard, unbreakable_aabbs=unbreakable_aabbs, workers=workers,
     )
+    stats["fault_rays"] += int(vr2.get("fault_rays", 0))
 
     # Aggregate cleared points per (surv_idx, target_zone)
     by_cand_tz: Dict[int, Dict[int, dict]] = defaultdict(dict)
@@ -2703,6 +2738,7 @@ def bake_vantages(
         np.vstack([np.array(cr_eye_e, np.float32), np.array(cr_muz_e, np.float32)]),
         bvo_hard=bvo_hard, unbreakable_aabbs=unbreakable_aabbs, workers=workers,
     )
+    stats["fault_rays"] += int(vr3.get("fault_rays", 0))
     crouch_ok_map: Dict[Tuple[int, int], bool] = {}
     for k, (ci, tz) in enumerate(cr_owner):
         crouch_ok_map[(ci, tz)] = bool(vr3["clear"][k] and vr3["clear"][n_cr + k])
@@ -3684,6 +3720,62 @@ def run_selftest() -> int:
     # Ensure low-cover boundary candidate sampling runs cleanly without depending on vantage-only perch state
     low_bound_cands = sample_boundary_candidates(perch_bna, perch_floor, spacing=36.0)
     check(len(low_bound_cands) > 0, "low_cover_boundary_candidates_runs_cleanly", str(len(low_bound_cands)))
+
+    # 6) vantage_trace_rays fault handling: strict st==1 only, <=1% (0 tolerated when n<100), fail-closed + fault_rays
+    import types as _types
+    prev_ts_mod = sys.modules.get("tracesvc")
+    try:
+        mock_ts = _types.ModuleType("tracesvc")
+        mock_ts.SIGHT_MASK = 1
+        mock_ts.BULLET_FOLIAGE_MASK = 1
+        one_f32_b = np.array([1.0], dtype="<f4").view(np.uint8)
+
+        def _make_mock_ts(sight_st: np.ndarray):
+            mock_ts.sight_trace = lambda _w, a_, b_, **kw: (sight_st.copy(), np.zeros(len(a_), dtype=np.int32))
+            def _bt(_w, a_, b_, **kw):
+                raw_ = np.zeros((len(a_), 44), dtype=np.uint8)
+                raw_[:, 0:4] = one_f32_b
+                return np.zeros(len(a_), dtype=np.uint32), raw_
+            mock_ts.bullet_trace = _bt
+
+        sys.modules["tracesvc"] = mock_ts
+        # 6a) st!=1 (e.g. st=2 import trap) MUST raise even on 1/200 rays
+        st_200_badcode = np.zeros(200, dtype=np.uint32); st_200_badcode[7] = 2
+        _make_mock_ts(st_200_badcode)
+        a200 = np.zeros((200, 3), dtype=np.float32); b200 = np.ones((200, 3), dtype=np.float32) * 100.0
+        raised_non1 = False
+        try:
+            vantage_trace_rays(None, a200, b200, bvo_hard=[], unbreakable_aabbs=[], workers=1)
+        except RuntimeError as exc:
+            raised_non1 = "non-access-fault" in str(exc)
+        check(raised_non1, "vantage_trace_rays_raises_on_non_access_fault_st2")
+
+        # 6b) Small batch (n=50 < 100) with 1 st=1 ray MUST raise (no flat 16-ray floor!)
+        st_50_one = np.zeros(50, dtype=np.uint32); st_50_one[0] = 1
+        _make_mock_ts(st_50_one)
+        a50 = np.zeros((50, 3), dtype=np.float32); b50 = np.ones((50, 3), dtype=np.float32) * 100.0
+        raised_small = False
+        try:
+            vantage_trace_rays(None, a50, b50, bvo_hard=[], unbreakable_aabbs=[], workers=1)
+        except RuntimeError as exc:
+            raised_small = "exceeds 1% cap" in str(exc)
+        check(raised_small, "vantage_trace_rays_raises_on_small_batch_st1")
+
+        # 6c) Large batch (n=200) with 2 st=1 rays (<=1%) fails closed on faulted indices & counts fault_rays==2
+        st_200_ok = np.zeros(200, dtype=np.uint32); st_200_ok[3] = 1; st_200_ok[11] = 1
+        _make_mock_ts(st_200_ok)
+        vr_ok = vantage_trace_rays(None, a200, b200, bvo_hard=[], unbreakable_aabbs=[], workers=1)
+        check(
+            vr_ok["fault_rays"] == 2 and not vr_ok["clear"][3] and not vr_ok["clear"][11]
+            and int(vr_ok["clear"].sum()) == 198,
+            "vantage_trace_rays_st1_under_1pct_fail_closed_and_counted",
+            f"fault_rays={vr_ok['fault_rays']} clear={int(vr_ok['clear'].sum())}",
+        )
+    finally:
+        if prev_ts_mod is None:
+            sys.modules.pop("tracesvc", None)
+        else:
+            sys.modules["tracesvc"] = prev_ts_mod
 
     print(f"[bake_btc1 selftest] {checks - len(fails)} of {checks} checks passed")
     return 1 if fails else 0

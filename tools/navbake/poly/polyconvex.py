@@ -527,12 +527,19 @@ def build_convex(nav, corners=8, borders="own", dev_cap=None, clear=None, split=
                 got[0] = list(cells)
             else:
                 cset = set(cells)
+                dir_walked = set()
+                for c_ in cells:
+                    for d_ in range(8):
+                        v_ = int(to[c_, d_])
+                        if v_ >= 0 and code[c_, d_] == WALKED and v_ in cset:
+                            dir_walked.add((c_, v_))
+                # Only two-way WALKED edges belong inside one polygon piece: never bridge one-way cliff drops!
                 c_nbrs = {}
                 for c_ in cells:
                     nb_ = []
                     for d_ in range(8):
                         v_ = int(to[c_, d_])
-                        if v_ >= 0 and code[c_, d_] == WALKED and v_ in cset:
+                        if v_ >= 0 and (c_, v_) in dir_walked and (v_, c_) in dir_walked:
                             nb_.append(v_)
                     c_nbrs[c_] = nb_
 
@@ -907,13 +914,13 @@ if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "compare":
     seed = int(sys.argv[5]) if len(sys.argv) > 5 else 1
     out = {}
     with tempfile.TemporaryDirectory() as tmp:
-        for name in ("rect", "convex"):
+        for name in ("shared", "convex"):
             t0 = time.time()
             data = af.build(nav, links, builder=name)
             tb = time.time() - t0
             bna = Path(tmp) / f"{name}.bna"; bna.write_bytes(data)
             info = af.read(data, nav)
-            B = build_convex(nav) if name == "convex" else polyareas.build(nav)
+            B = build_convex(nav, borders="shared" if name == "shared" else "own")
             P = pl.Planner(bna, nav)
             ncell = np.bincount(P.cells, minlength=len(P.areas))
             F = P.F
@@ -936,13 +943,13 @@ if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "compare":
                              no_area_cells=int(np.sum(B["cell_area"] < 0)), route_ms=round(1000 * tq / pairs, 2), res=res,
                              steer_routed=routed, steer_leave=off, len_median=round(float(np.median(ratios)), 3),
                              len_worst=round(float(max(ratios)), 3))
-    a, b = out["rect"], out["convex"]
+    a, b = out["shared"], out["convex"]
     reach = sum(1 for x, y in zip(a["res"], b["res"]) if x[0] == y[0])
-    for name in ("rect", "convex"):
+    for name in ("shared", "convex"):
         o = out[name]
         print(f"{name}: areas {o['areas']}, portals {o['portals']}, file {o['bytes']} B, build {o['build_s']} s; cells/area median "
               f"{o['cells_median']:.0f} p90 {o['cells_p90']:.0f}; area u2 median {o['area_u2_median']:.0f} p90 {o['area_u2_p90']:.0f}; "
               f"floor in areas of 100+ cells {o['floor_in_100plus']}; join breaks {o['join_breaks']}; cells in no area "
               f"{o['no_area_cells']}; route {o['route_ms']} ms; steer over {o['steer_routed']} routed: leave areas {o['steer_leave']}, "
               f"length / grid shortest walk median {o['len_median']} worst {o['len_worst']}")
-    print(f"reachability equal rect vs convex: {reach} of {pairs}")
+    print(f"reachability equal shared vs convex: {reach} of {pairs}")

@@ -69,6 +69,7 @@ ENT_LINKTYPE = 0x101
 ENT_MODEL = 0x8C
 ENT_CLIENT = 0x158
 ENT_CLASSNAME = 0x174
+ENT_TARGETNAME = 0x17A
 SL_BASE_PTR = 0x01E32000
 
 S1_VA, S1_LEN = 0x01C918B0, 24604     # world sectors
@@ -181,13 +182,14 @@ def _sl_str(data: bytes | bytearray, sid: int) -> str:
 
 
 def scan_entities(data: bytes | bytearray) -> list[dict[str, Any]]:
-    """List every entity slot with a non-empty classname in captured .data."""
+    """List every entity slot with a non-empty classname in captured .data (including ENT_TARGETNAME at +0x17A)."""
     out: list[dict[str, Any]] = []
     for n in range(NGENT):
         o = GENT + n * GENT_STRIDE - DATA_VA
         cls = _sl_str(data, _u16(data, o + ENT_CLASSNAME))
         if not cls:
             continue
+        tn = _sl_str(data, _u16(data, o + ENT_TARGETNAME))
         origin = struct.unpack_from("<3f", data, o + 0x138)
         absmid = struct.unpack_from("<3f", data, o + 0x120)
         abshalf = struct.unpack_from("<3f", data, o + 0x12C)
@@ -196,6 +198,7 @@ def scan_entities(data: bytes | bytearray) -> list[dict[str, Any]]:
         out.append({
             "slot": n,
             "classname": cls,
+            "targetname": tn,
             "linked": int(data[o + ENT_LINKED]),
             "link_type": int(data[o + ENT_LINKTYPE]),
             "contents": _u32(data, o + 0x11C),
@@ -205,6 +208,192 @@ def scan_entities(data: bytes | bytearray) -> list[dict[str, Any]]:
             "absmin": absmin,
             "absmax": absmax,
         })
+    return out
+
+
+# Objective targetnames across IW5 multiplayer modes (excludes off-map skybox template 'bombtrigger')
+IW5_OBJECTIVE_TARGETNAMES: dict[str, str] = {
+    "hq_hardpoint": "HQ_radio",
+    "radiotrigger": "HQ_trigger",
+    "flag_primary": "DOM_flag",
+    "ctf_zone_allies": "CTF_flag",
+    "ctf_zone_axis": "CTF_flag",
+    "ctf_trig_allies": "CTF_flag",
+    "ctf_trig_axis": "CTF_flag",
+    "bombzone": "SD_bombzone",
+    "dd_bombzone": "DD_bombzone",
+    "sab_bomb": "SAB_bomb",
+    "sab_bomb_allies": "SAB_site",
+    "sab_bomb_axis": "SAB_site",
+    "grnd_dropzone": "GRND_dropzone",
+    "grnd_zone": "GRND_zone",
+}
+
+
+def parse_mapents_text(txt: str) -> list[dict[str, str]]:
+    """Parse Quake/IW5 MapEnts entityString (`{ "key" "val" }`) into a list of dicts."""
+    ents: list[dict[str, str]] = []
+    cur: dict[str, str] | None = None
+    for raw_ln in txt.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        if ln == "{":
+            cur = {}
+        elif ln == "}":
+            if cur is not None:
+                ents.append(cur)
+                cur = None
+        elif cur is not None and ln.startswith('"'):
+            parts = ln.split('"')
+            if len(parts) >= 4:
+                cur[parts[1]] = parts[3]
+    return ents
+
+
+def extract_mapents_from_capture(cap: dict[str, Any]) -> list[dict[str, str]]:
+    """Extract the full un-deleted MapEnts entity list directly from cap['zones']['records'].
+
+    TDM captures delete other modes' objective entities from g_entities at map init, whereas
+    zones.bin retains the complete raw MapEnts->entityString containing all HQ/DOM/CTF/SD/DD/SAB/GRND entities.
+    """
+    zones = cap.get("zones")
+    if not isinstance(zones, dict):
+        return []
+    for rec in zones.get("records") or ():
+        blob = rec.get("bytes") if isinstance(rec, dict) else None
+        if not isinstance(blob, (bytes, bytearray)):
+            continue
+        pos = blob.find(b'"worldspawn"')
+        if pos < 0:
+            continue
+        s = blob.rfind(b"\x00", 0, pos) + 1
+        e = blob.find(b"\x00", pos)
+        if e < 0:
+            e = len(blob)
+        txt = bytes(blob[s:e]).decode("latin1", "replace")
+        if '"classname"' in txt:
+            return parse_mapents_text(txt)
+    return []
+
+
+def _parse_origin_3f(val: Any) -> tuple[float, float, float] | None:
+    if val is None:
+        return None
+    if isinstance(val, (tuple, list)) and len(val) >= 3:
+        pts = (float(val[0]), float(val[1]), float(val[2]))
+    else:
+        parts = str(val).split()
+        if len(parts) < 3:
+            return None
+        try:
+            pts = (float(parts[0]), float(parts[1]), float(parts[2]))
+        except ValueError:
+            return None
+    if not all(abs(v) < 32768.0 and v == v for v in pts):
+        return None
+    if max(abs(v) for v in pts) < 1.0:
+        return None
+    return pts
+
+
+def extract_objectives_from_capture(
+    cap: dict[str, Any],
+    *,
+    spawn_points: list[tuple[float, float, float]] | None = None,
+    bounds_pad_xy: float = 1536.0,
+    bounds_pad_z: float = 1024.0,
+) -> list[dict[str, Any]]:
+    """Extract real in-bounds IW5 mode objectives from zones.bin MapEnts (+ g_entities[ENT_TARGETNAME] fallback).
+
+    Skips off-map staging templates (e.g. bombtrigger skybox template and off-map radiotriggers such as
+    (-8512, 9344, 72) on mp_boardwalk/mp_terminal_cls) by bounding against map spawns when available.
+    """
+    mapents = extract_mapents_from_capture(cap)
+    gents = scan_entities(cap["data"]) if isinstance(cap.get("data"), (bytes, bytearray)) else []
+
+    # Derive playable world bounds from spawns (MapEnts spawns + g_entities spawns + caller spawn_points)
+    sp_pts: list[tuple[float, float, float]] = list(spawn_points or ())
+    if not sp_pts:
+        for e in mapents:
+            cls = str(e.get("classname") or "").lower()
+            if ("spawn" in cls or cls == "info_player_start") and "intermission" not in cls and "worldspawn" not in cls:
+                org = _parse_origin_3f(e.get("origin"))
+                if org is not None:
+                    sp_pts.append(org)
+        for e in gents:
+            cls = str(e.get("classname") or "").lower()
+            if ("spawn" in cls or cls == "info_player_start") and "intermission" not in cls and "worldspawn" not in cls:
+                org = _parse_origin_3f(e.get("origin"))
+                if org is not None:
+                    sp_pts.append(org)
+
+    bounds: tuple[float, float, float, float, float, float] | None = None
+    if sp_pts:
+        xs = [p[0] for p in sp_pts]
+        ys = [p[1] for p in sp_pts]
+        zs = [p[2] for p in sp_pts]
+        bounds = (
+            min(xs) - bounds_pad_xy, max(xs) + bounds_pad_xy,
+            min(ys) - bounds_pad_xy, max(ys) + bounds_pad_xy,
+            min(zs) - bounds_pad_z, max(zs) + bounds_pad_z,
+        )
+
+    def _in_bounds(pt: tuple[float, float, float]) -> bool:
+        if bounds is None:
+            return True
+        return (
+            bounds[0] <= pt[0] <= bounds[1]
+            and bounds[2] <= pt[1] <= bounds[3]
+            and bounds[4] <= pt[2] <= bounds[5]
+        )
+
+    def _classify_tn(tn_low: str) -> str | None:
+        if not tn_low or tn_low == "bombtrigger":
+            return None
+        kind = IW5_OBJECTIVE_TARGETNAMES.get(tn_low)
+        if kind is not None:
+            return kind
+        if "ctf" in tn_low and ("flag" in tn_low or "zone" in tn_low or "trig" in tn_low):
+            return "CTF_flag"
+        return None
+
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[str, int, int, int]] = set()
+
+    def _add(kind: str, tn: str, lbl: str, org: tuple[float, float, float], source: str) -> None:
+        if not _in_bounds(org):
+            return
+        key = (kind, int(round(org[0] / 4.0)), int(round(org[1] / 4.0)), int(round(org[2] / 4.0)))
+        if key in seen:
+            return
+        seen.add(key)
+        out.append({
+            "kind": kind,
+            "targetname": tn,
+            "label": lbl,
+            "origin": org,
+            "source": source,
+        })
+
+    for e in mapents:
+        tn = str(e.get("targetname") or "").strip()
+        kind = _classify_tn(tn.lower())
+        if kind is None:
+            continue
+        org = _parse_origin_3f(e.get("origin"))
+        if org is not None:
+            _add(kind, tn, str(e.get("script_label") or "").strip(), org, "zones_mapents")
+
+    for e in gents:
+        tn = str(e.get("targetname") or "").strip()
+        kind = _classify_tn(tn.lower())
+        if kind is None:
+            continue
+        org = _parse_origin_3f(e.get("origin"))
+        if org is not None:
+            _add(kind, tn, "", org, "gentity_targetname")
+
     return out
 
 

@@ -566,6 +566,106 @@ def _extract_bvo1_with_keywords(
         eb.classify_smodel = orig_smod_fn
 
 
+def _find_roach_motel_entry_links(bna_bytes: bytes) -> set[int]:
+    """Return link indices that enter a dead-end sink SCC unable to return to Primary SCC.
+
+    Removing directed edges (u -> v) where v cannot reach Primary SCC preserves Primary SCC and
+    every valid return path identically, while preventing bots from entering one-way roach motels.
+    """
+    import tempfile
+    import bake_btc1
+
+    with tempfile.NamedTemporaryFile(suffix=".bna", delete=False) as tf:
+        tf.write(bna_bytes)
+        tmp_p = Path(tf.name)
+    try:
+        parsed = bake_btc1.load_bna(tmp_p)
+    finally:
+        try:
+            tmp_p.unlink()
+        except OSError:
+            pass
+
+    areas = parsed.get("areas", ())
+    n = len(areas)
+    if n == 0:
+        return set()
+    adj: list[list[int]] = [[] for _ in range(n)]
+    radj: list[list[int]] = [[] for _ in range(n)]
+    for p in parsed.get("portals", ()):
+        a, b = int(p["from_area"]), int(p["to_area"])
+        if 0 <= a < n and 0 <= b < n:
+            adj[a].append(b)
+            radj[b].append(a)
+            if not p.get("one_way"):
+                adj[b].append(a)
+                radj[a].append(b)
+    links = parsed.get("links", ())
+    for lk in links:
+        for a in lk.get("from_areas", ()):
+            for b in lk.get("to_areas", ()):
+                ia, ib = int(a), int(b)
+                if 0 <= ia < n and 0 <= ib < n:
+                    adj[ia].append(ib)
+                    radj[ib].append(ia)
+
+    # Iterative Kosaraju SCC to find largest-area Primary SCC
+    visited = [False] * n
+    order: list[int] = []
+    for s in range(n):
+        if visited[s]:
+            continue
+        stack = [(s, 0)]
+        visited[s] = True
+        while stack:
+            u, idx = stack[-1]
+            if idx < len(adj[u]):
+                stack[-1] = (u, idx + 1)
+                v = adj[u][idx]
+                if not visited[v]:
+                    visited[v] = True
+                    stack.append((v, 0))
+            else:
+                stack.pop()
+                order.append(u)
+    scc_id = [-1] * n
+    sccs: list[list[int]] = []
+    for s in reversed(order):
+        if scc_id[s] >= 0:
+            continue
+        cid = len(sccs)
+        comp = [s]
+        scc_id[s] = cid
+        q = [s]
+        while q:
+            u = q.pop()
+            for v in radj[u]:
+                if scc_id[v] < 0:
+                    scc_id[v] = cid
+                    comp.append(v)
+                    q.append(v)
+        sccs.append(comp)
+    if not sccs:
+        return set()
+    primary = max(sccs, key=len)
+    can_reach_primary = set(primary)
+    rq = list(primary)
+    while rq:
+        u = rq.pop()
+        for prev_u in radj[u]:
+            if prev_u not in can_reach_primary:
+                can_reach_primary.add(prev_u)
+                rq.append(prev_u)
+
+    dead_links: set[int] = set()
+    for idx_l, lk in enumerate(links):
+        f_list = [int(a) for a in lk.get("from_areas", ()) if 0 <= int(a) < n]
+        t_list = [int(b) for b in lk.get("to_areas", ()) if 0 <= int(b) < n]
+        if f_list and t_list and any(a in can_reach_primary for a in f_list) and all(b not in can_reach_primary for b in t_list):
+            dead_links.add(idx_l)
+    return dead_links
+
+
 def _align_kept_links_to_bna(bna_bytes: bytes, source_links: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Align source typed links 1:1 with the LINK4 rows kept inside bna_bytes by areafile.build()."""
     import bnm1
@@ -1140,7 +1240,7 @@ def bake_map(
     workers: int = 4,
     overrides_path: Path | None = None,
     progress_stream: Any = None,
-    audit_steep_walks: bool = False,
+    audit_steep_walks: bool = True,
 ) -> dict[str, Any]:
     """Run the full Stage 2.1 unicorn-free bare-map pipeline and emit all outputs + repack_cache.npz."""
     stream = sys.stdout if progress_stream is None else progress_stream
@@ -1298,10 +1398,14 @@ def bake_map(
     kept_links = _align_kept_links_to_bna(base_bna_bytes, l1_links)
     frozen_clear = list(getattr(areafile.build, "v1_extra_clear", None) or ())
 
-    # If initial overrides already specify disabled_links, apply link filter on top of frozen base
-    if disabled_links:
+    # Prune any dead-end one-way links entering inescapable roach-motel sinks, merged with disabled_links
+    roach_links = _find_roach_motel_entry_links(base_bna_bytes)
+    if roach_links:
+        _log(f"Pruned {len(roach_links)} dead-end roach-motel entry link(s) from .bna")
+    eff_disabled = set(disabled_links) | roach_links
+    if eff_disabled:
         import overrides as ov_mod
-        bna_bytes, active_links = ov_mod.filter_bna_v4_links(base_bna_bytes, kept_links, disabled_links)
+        bna_bytes, active_links = ov_mod.filter_bna_v4_links(base_bna_bytes, kept_links, eff_disabled)
     else:
         bna_bytes, active_links = base_bna_bytes, kept_links
 
@@ -1379,6 +1483,7 @@ def bake_map(
         "ff_path": str(ff_path),
         "frozen_clear_count": len(frozen_clear),
         "applied_extra_seeds": [list(p) for p in extra_seeds],
+        "auto_disabled_links": sorted(roach_links),
         "kept_links": kept_links,
         "zones": btz_cache["zones"],
         "area_to_zone": btz_cache["area_to_zone"],
@@ -1427,7 +1532,7 @@ def bake_map(
     }
 
     preview, readiness = _build_preview_and_readiness(
-        mapname, bna_parsed, btz_parsed, kept_links, disabled_links,
+        mapname, bna_parsed, btz_parsed, kept_links, eff_disabled,
         spawns_raw, spawns_snapped, bf_stats, l1_stats, timings,
     )
     (out_dir / "preview_2d.json").write_text(json.dumps(preview, separators=(",", ":")), encoding="utf-8")
@@ -1474,8 +1579,9 @@ def main() -> int:
     ap.add_argument("--overrides", type=Path, default=None)
     ap.add_argument(
         "--audit-steep-walks",
-        action="store_true",
-        help="Run live 3 ms steep uphill walk audit before Layer 1 baking (default OFF)",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Run live 3 ms steep uphill walk audit before Layer 1 baking (default ON)",
     )
     args = ap.parse_args()
     res = bake_map(

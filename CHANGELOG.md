@@ -4,6 +4,26 @@ All notable user-facing changes to **BWR Map Studio** for Call of Duty: Modern W
 
 ---
 
+## v1.0.2: MW3 Reachability, Staircase & Rebake Pipeline Improvements
+
+### Navigation & Floor Discovery
+- **45-Degree Staircase & Vertical Probe Fixes:** Fixed coarse floor flooding capping upward steps below standard 45-degree staircases and prevented lower Z-bin probe failures from blocking adjacent uphill stair cells, recovering multi-story staircases and elevated terraces on custom maps.
+- **Real Mode Objective Seeding & Reachability:** Extracted real MW3 game-mode objectives (Headquarters, Domination, Capture the Flag, Search & Destroy, Demolition, Sabotage, and Drop Zone) directly from map entity definitions to seed floor discovery and check objective reachability while ignoring off-map staging templates.
+- **Low-Lintel Doorways, Cliff-Rim Safety, Portal Cleanup & Steep-Walk Audit:** Added a low-lintel floor-finder retry for tight 50-82 unit doorways, unrailed cliff-rim margin erosion over lethal drop-offs and kill triggers (preserving narrow bridges and waist-high cover props), narrow uphill corner-sliver portal cleanup (preserving broad parallel ramps), and enabled the steep-walk audit by default.
+
+### Links, Repacks & Bake Resilience
+- **Reactive Rooftop Ladder Descents & Dead-End Link Pruning:** Fixed reactive downward ladder links off rooftops so bots climb down safely without fall damage, automatically pruned one-way dead-end ("roach-motel") entry links, and persisted auto-disabled links in the offline repack cache, 2D preview, and readiness report so offline repacks never silently restore them.
+- **Resilient Vantage Baking on Custom Maps:** Treated rare (`<=1%`) unmapped-entity access faults during vantage raytracing as solid-blocked (matching sky-cover behavior) instead of aborting a custom-map bake, while still failing closed on higher fault rates or non-access errors.
+- **Cleaner Polygon Builder:** Retired the legacy rectangular polygon builder so all bakes run on the shared-border polygon pipeline.
+
+---
+
+## v1.0.1: Plutonium Capture Plugin Compatibility
+
+- **MSVC v143 Build Toolchain Fix:** Pinned release builds to Visual Studio 2022 (MSVC v143) with an automated x86 PE linker check so `bwmapcap.dll` loads cleanly in Plutonium IW5 r5369.
+
+---
+
 ## v1.0.0: Public Release (Desktop Studio GUI + Mapper CLI)
 
 ### Visual Desktop Studio GUI (`BWR-MapStudio.exe`)

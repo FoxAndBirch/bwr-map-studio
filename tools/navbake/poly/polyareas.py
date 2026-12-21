@@ -1,15 +1,12 @@
-"""Whole-cell convex walking areas from a BNAV floor (polygon design v0, step-1 builder; nav 11-08). JOIN-AWARE: two cells
-are in one area only across walked joins. A rectangle grows along x only where each step's east/west join is walked,
-and down y only where every cell of the new row is walk-joined to the cell above it AND its own row is joined across; two
-pieces merge (convex union, span cap) only where EVERY 4-neighbour cell pair across their shared edge is walk-joined
-BOTH ways (a one-way walk-down is a portal, never inside an area), so no area ever spans a wall, railing or gap that the floor's joins refuse (probe 3 merged by cell
-position alone and could). Regions: BFS over walked joins, never overlapping in plan. build(nav) -> dict."""
+"""Shared BNAV floor loader, join-filter, clearing, and flatness-part helpers for convex polygon builders.
+
+The legacy rectangle builder (polyareas.build / builder='rect') was retired in WS-A.2; use
+areafile.build(..., builder='shared') (which dispatches to polyconvex.build_convex + polyborders.py).
+"""
 import struct
 from collections import defaultdict, deque
 
 import numpy as np
-import shapely
-from shapely.geometry import box
 
 WALKED = 1
 WALL = 2
@@ -162,115 +159,3 @@ def flat_parts(F, regions, cap):
                         q.append(nb)
             pid += 1
     return part
-
-
-def build(nav, span=512.0, dev_cap=None, clear=None, split=None, F=None):
-    """dev_cap (nav 11-09): with a cap, no area crosses a flat_parts border, so no area's cells leave a plane by more than
-    the cap where the parts hold it; None is the builder as it was. clear (nav 11-10, .bna v3): cleared() cells are in no
-    region and no area (cell_area -1), and no join reaches one; None is the builder as it was. split (nav 11-10, v4's
-    no-stand areas): an int per cell; no area holds two cells of different values (regions are not split: a walk still
-    crosses), so an area is all no-stand or none; None is the builder as it was."""
-    F = apply_clear(load(nav) if F is None else F, clear)
-    ix, iy, z, to, code, cell, n = F["ix"], F["iy"], F["z"], F["to"], F["code"], F["cell"], F["n"]
-    region = np.full(n, -1, dtype=np.int64)
-    regions = []
-    gone = F.get("clear")
-    for s in np.lexsort((ix, iy, z)):
-        if region[s] >= 0 or (gone is not None and gone[s]):
-            continue
-        rid = len(regions); held = {(int(ix[s]), int(iy[s]))}; region[s] = rid; members = [int(s)]; q = deque([int(s)])
-        while q:
-            c = q.popleft()
-            for d in range(8):
-                v = int(to[c, d])
-                if v < 0 or code[c, d] != WALKED or region[v] >= 0:
-                    continue
-                if abs(int(ix[v]) - int(ix[c])) > 1 or abs(int(iy[v]) - int(iy[c])) > 1:
-                    continue        # a walk-off landing cells away: another level (a drop link), not this region
-                key = (int(ix[v]), int(iy[v]))
-                if key in held:
-                    continue
-                held.add(key); region[v] = rid; members.append(v); q.append(v)
-        regions.append(members)
-    part = flat_parts(F, regions, dev_cap) if dev_cap is not None else None
-
-    def joined(a, b):
-        """Walked join between cells a and b BOTH ways (nav 11-08: 'either way' let an area hold a one-way walk-down,
-        2,145 of them on Highrise v7, and a planner treating the area as walkable climbed back up; the reference planner
-        routed 3 of 100 pairs the floor cannot). A one-way step is a portal between two areas."""
-        ab = any(int(to[a, d]) == b and code[a, d] == WALKED for d in range(8))
-        ba = any(int(to[b, d]) == a and code[b, d] == WALKED for d in range(8))
-        return ab and ba and (part is None or part[a] == part[b]) and (split is None or split[a] == split[b])
-
-    areas = []          # (region, polygon, [cells])
-    for rid, members in enumerate(regions):
-        at = {(int(ix[c]), int(iy[c])): c for c in members}
-        left = set(at)
-        rects = []
-        for (x, y) in sorted(at, key=lambda k: (k[1], k[0])):
-            if (x, y) not in left:
-                continue
-            x1 = x
-            while (x1 + 1, y) in left and joined(at[(x1, y)], at[(x1 + 1, y)]):
-                x1 += 1
-            y1 = y
-            while True:
-                row = [(xx, y1 + 1) for xx in range(x, x1 + 1)]
-                if not all(p in left for p in row):
-                    break
-                if not all(joined(at[(xx, y1)], at[(xx, y1 + 1)]) for xx in range(x, x1 + 1)):
-                    break
-                if not all(joined(at[(xx, y1 + 1)], at[(xx + 1, y1 + 1)]) for xx in range(x, x1)):
-                    break
-                y1 += 1
-            cells = [at[(xx, yy)] for yy in range(y, y1 + 1) for xx in range(x, x1 + 1)]
-            for yy in range(y, y1 + 1):
-                for xx in range(x, x1 + 1):
-                    left.discard((xx, yy))
-            rects.append((box(x * cell - cell / 2, y * cell - cell / 2, x1 * cell + cell / 2, y1 * cell + cell / 2), cells))
-        # join-aware convex merge
-        pieces = rects
-        merged = True
-        while merged:
-            merged = False
-            tree = shapely.STRtree([p for p, _ in pieces]); used = [False] * len(pieces); out = []
-            for i, (p, pc) in enumerate(pieces):
-                if used[i]:
-                    continue
-                used[i] = True; cur, cc = p, list(pc)
-                pos = {(int(ix[c]), int(iy[c])): c for c in cc}
-                for j in tree.query(cur, predicate="touches"):
-                    j = int(j)
-                    if used[j] or cur.intersection(pieces[j][0]).length <= 1e-9:
-                        continue
-                    u = cur.union(pieces[j][0])
-                    if u.geom_type != "Polygon" or abs(u.area - u.convex_hull.area) > 1e-6 * max(u.area, 1.0):
-                        continue
-                    x0, y0, x1b, y1b = u.bounds
-                    if max(x1b - x0, y1b - y0) > span:
-                        continue
-                    ok, across = True, 0
-                    for c2 in pieces[j][1]:
-                        k2 = (int(ix[c2]), int(iy[c2]))
-                        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-                            c1 = pos.get((k2[0] + dx, k2[1] + dy))
-                            if c1 is not None:
-                                across += 1
-                                if not joined(c1, c2):
-                                    ok = False; break
-                        if not ok:
-                            break
-                    if not ok or across == 0:
-                        continue
-                    cur = u; used[j] = True; merged = True
-                    cc += pieces[j][1]
-                    for c2 in pieces[j][1]:
-                        pos[(int(ix[c2]), int(iy[c2]))] = c2
-                out.append((cur, cc))
-            pieces = out
-        for p, pc in pieces:
-            areas.append((rid, p, pc))
-    cell_area = np.full(n, -1, dtype=np.int64)
-    for k, (_rid, _p, pc) in enumerate(areas):
-        cell_area[pc] = k
-    return dict(F, regions=regions, areas=areas, cell_area=cell_area, part=part)

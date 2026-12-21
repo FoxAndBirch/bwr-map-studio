@@ -321,12 +321,12 @@ def test_obb_segment(
     b: Tuple[float, float, float],
     obbs: Sequence[Dict[str, Any]],
 ) -> int:
-    """Exact Python mirror of botnav_eyes.hpp::test_obb_segment (lines 739-795).
+    """Exact Python mirror of botnav_eyes.hpp::test_obb_segment.
 
     Returns RAY_CLEAR (0), RAY_DEGRADED (1), or RAY_BLOCKED (2).
     - kind=0 (opaque blinds): hard block, NO inside-skip
-    - kind=1 (dense hedge):   hard block unless observer eye `a` is inside OBB
-    - kind=2 (semi-opaque):   degraded unless observer eye `a` is inside OBB
+    - kind=1 (dense hedge):   hard block outside; RAY_DEGRADED when observer eye `a` is inside
+    - kind=2 (semi-opaque):   RAY_DEGRADED both outside and when observer eye `a` is inside
     """
     if not obbs:
         return RAY_CLEAR
@@ -388,6 +388,7 @@ def test_obb_segment(
             continue
         kind = o["kind"]
         if inside and kind != OBB_KIND_OPAQUE_BLINDS:
+            worst = max(worst, RAY_DEGRADED)
             continue
         if kind == OBB_KIND_OPAQUE_BLINDS or kind == OBB_KIND_DENSE_HEDGE:
             return RAY_BLOCKED
@@ -1214,13 +1215,17 @@ def run_selftest() -> None:
     assert parsed["threat_vis"] == kw["threat_vis"]
     assert parsed["clear_frac"] == kw["clear_frac"]
 
-    # KG2: OBB slab parity (kind=0 NO inside-skip, kind=2 inside-skip + outside degraded)
+    # KG2: OBB slab parity (kind=0 NO inside-skip; kind=1/2 inside -> RAY_DEGRADED matching botnav_eyes.hpp)
     obbs = parsed["visual_obbs"]
     assert test_obb_segment((200.0, 200.0, 50.0), (300.0, 200.0, 50.0), obbs) == RAY_BLOCKED
     assert test_obb_segment((250.0, 200.0, 50.0), (300.0, 200.0, 50.0), obbs) == RAY_BLOCKED
     assert test_obb_segment((400.0, 200.0, 40.0), (600.0, 200.0, 40.0), obbs) == RAY_DEGRADED
-    assert test_obb_segment((500.0, 200.0, 40.0), (600.0, 200.0, 40.0), obbs) == RAY_CLEAR
+    assert test_obb_segment((500.0, 200.0, 40.0), (600.0, 200.0, 40.0), obbs) == RAY_DEGRADED
     assert test_obb_segment((200.0, 350.0, 50.0), (300.0, 350.0, 50.0), obbs) == RAY_CLEAR
+    # Verify kind=1 dense hedge: outside -> RAY_BLOCKED, inside -> RAY_DEGRADED
+    hedge_obb = dict(obbs[1], kind=OBB_KIND_DENSE_HEDGE)
+    assert test_obb_segment((400.0, 200.0, 40.0), (600.0, 200.0, 40.0), [hedge_obb]) == RAY_BLOCKED
+    assert test_obb_segment((500.0, 200.0, 40.0), (600.0, 200.0, 40.0), [hedge_obb]) == RAY_DEGRADED
 
     # KG3: Boundary MAX_ZONES = 255 (valid zone IDs 0..254, NO_ZONE = 0xFF distinct)
     z255 = []
