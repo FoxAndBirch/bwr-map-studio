@@ -30,6 +30,8 @@
 
   const state = {
     settings: null,
+    activeGame: "iw5",
+    gameProfile: null,
     maps: [],
     activeMap: null,
     preview: null,
@@ -74,6 +76,10 @@
     },
     hoverLink: null,
     hoverVantage: null,
+    cursorWorld: null,
+    hover3d: { raf: 0, lastTs: 0, sx: 0, sy: 0, pending: false },
+    coordFlashTimer: 0,
+    lastCoordText: "X: --  Y: --  Z: --",
     // Z-cut (3D) / Z-slice (2D) filter
     allFloors: true,
     sliceZ: 0,
@@ -85,6 +91,9 @@
       areaFill: true,
       edges: true,
       portals: true,
+      crouch: true,
+      water: false,
+      tanks: true,
       mesh: true,
       viewblockers: true,
       links: true,
@@ -125,6 +134,11 @@
     grid: { vao: null, vbo: null, count: 0 },
     areaFill: { vao: null, vbo: null, count: 0 },
     areaEdge: { vao: null, vbo: null, count: 0 },
+    crouchFill: { vao: null, vbo: null, count: 0 },
+    crouchEdge: { vao: null, vbo: null, count: 0 },
+    waterFill: { vao: null, vbo: null, count: 0 },
+    tankLines: { vao: null, vbo: null, count: 0 },
+    tankPts: { vao: null, vbo: null, count: 0 },
     portals: { vao: null, vbo: null, count: 0 },
     links: { vao: null, vbo: null, count: 0 },
     vantageLines: { vao: null, vbo: null, count: 0 },
@@ -277,6 +291,29 @@
     return [0.933, 0.408, 0.133]; // Sky-exposed warm orange
   }
 
+  function stanceName(stance) {
+    const s = Number(stance || 0);
+    if (s >= 3) { return "Prone"; }
+    if (s >= 2) { return "Crouch"; }
+    return "Stand";
+  }
+
+  function supportsWaterTiers() {
+    return Boolean(state.gameProfile && state.gameProfile.supports_water_tiers);
+  }
+
+  function supportsTankCorridors() {
+    return Boolean(state.gameProfile && state.gameProfile.supports_tank_corridors);
+  }
+
+  function waterTierRgb(tier) {
+    const wt = Number(tier || 0);
+    if (wt >= 3) { return [0.31, 0.27, 0.90]; }
+    if (wt === 2) { return [0.15, 0.39, 0.92]; }
+    if (wt === 1) { return [0.22, 0.74, 0.97]; }
+    return [0.24, 0.32, 0.34];
+  }
+
   function areaRgb(area, zmin, zmax) {
     let mode = state.colorMode;
     if (state.layers.sky) {
@@ -286,6 +323,16 @@
     }
     if (mode === "sky") {
       return skyAreaRgb(area);
+    }
+    if (mode === "water") {
+      const wt = Number(area.water_tier || 0);
+      return wt > 0 ? waterTierRgb(wt) : [0.24, 0.32, 0.34];
+    }
+    if (mode === "stance") {
+      const st = Number(area.stance || 0);
+      if (st >= 3) { return [0.90, 0.25, 0.25]; }
+      if (st >= 2) { return [0.96, 0.62, 0.05]; }
+      return [0.16, 0.72, 0.62];
     }
     if (mode === "zone") {
       const zid = area.zone_id;
@@ -439,6 +486,73 @@
           ch
         );
       }
+      if (state.layers.crouch) {
+        ctx.save();
+        ctx.lineWidth = 1.6;
+        for (let i = 0; i < p.areas.length; i++) {
+          const a = p.areas[i];
+          if (Number(a.stance || 0) < 2 || !isZOnFloor(a.z)) { continue; }
+          drawAreaPoly2D(
+            ctx,
+            a.poly || a.poly_3d,
+            "rgba(245, 158, 11, 0.56)",
+            "rgba(255, 204, 38, 0.98)",
+            cw,
+            ch
+          );
+        }
+        ctx.restore();
+      }
+      if (state.layers.water && supportsWaterTiers()) {
+        ctx.save();
+        ctx.lineWidth = 1.4;
+        for (let i = 0; i < p.areas.length; i++) {
+          const a = p.areas[i];
+          const wt = Number(a.water_tier || 0);
+          if (wt <= 0 || !isZOnFloor(a.z)) { continue; }
+          const wrgb = waterTierRgb(wt);
+          drawAreaPoly2D(
+            ctx,
+            a.poly || a.poly_3d,
+            rgbCss(wrgb, 0.54),
+            rgbCss(wrgb, 0.94),
+            cw,
+            ch
+          );
+        }
+        ctx.restore();
+      }
+    }
+
+    // 1b. Tank Corridors (.bvt1, T4 only)
+    if (state.layers.tanks && supportsTankCorridors() && p.tanks && p.tanks.nodes && p.tanks.edges) {
+      const tNodes = p.tanks.nodes;
+      const tEdges = p.tanks.edges;
+      ctx.save();
+      ctx.strokeStyle = "rgba(245, 158, 11, 0.90)";
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      for (let i = 0; i < tEdges.length; i++) {
+        const u = tNodes[tEdges[i][0]];
+        const v = tNodes[tEdges[i][1]];
+        if (!u || !v) { continue; }
+        if (!state.allFloors && !isZOnFloor(u.pos[2]) && !isZOnFloor(v.pos[2])) { continue; }
+        const pa = worldToScreen(u.pos[0], u.pos[1], cw, ch);
+        const pb = worldToScreen(v.pos[0], v.pos[1], cw, ch);
+        ctx.moveTo(pa.x, pa.y);
+        ctx.lineTo(pb.x, pb.y);
+      }
+      ctx.stroke();
+      ctx.fillStyle = "#fbbf24";
+      for (let i = 0; i < tNodes.length; i++) {
+        const nd = tNodes[i];
+        if (!isZOnFloor(nd.pos[2])) { continue; }
+        const pt = worldToScreen(nd.pos[0], nd.pos[1], cw, ch);
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, 2.6, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
     }
 
     // 2. One-Way Drop Portals
@@ -971,6 +1085,123 @@
     return null;
   }
 
+  function raycastHover3D(sx, sy) {
+    const rect = els.canvasStage.getBoundingClientRect();
+    const ray = unprojectRay(sx, sy, rect.width, rect.height);
+    if (!ray) {
+      return null;
+    }
+    const cut = effectiveCutZ();
+    let bestT = Infinity;
+    let bestPt = null;
+    let bestAreaIdx = -1;
+    const tris = glState.areaTris;
+    for (let i = 0; i < tris.length; i++) {
+      const tr = tris[i];
+      if (tr[3] > cut) { continue; }
+      const t = rayTriangleHit(ray.o, ray.d, tr[0], tr[1], tr[2]);
+      if (t > 0 && t < bestT) {
+        bestT = t;
+        bestAreaIdx = tr[4];
+        bestPt = [
+          ray.o[0] + ray.d[0] * t,
+          ray.o[1] + ray.d[1] * t,
+          ray.o[2] + ray.d[2] * t,
+        ];
+      }
+    }
+    if (bestPt) {
+      return { pt: bestPt, areaIdx: bestAreaIdx };
+    }
+    const b = (state.preview && state.preview.bounds) || { zmin: 0, zmax: 0 };
+    const planeZ = state.allFloors ? (Number(b.zmin || 0) + Number(b.zmax || 0)) * 0.5 : cut;
+    if (Math.abs(ray.d[2]) > 1e-4) {
+      const t = (planeZ - ray.o[2]) / ray.d[2];
+      if (t > 0 && t < 50000) {
+        return {
+          pt: [
+            ray.o[0] + ray.d[0] * t,
+            ray.o[1] + ray.d[1] * t,
+            planeZ,
+          ],
+          areaIdx: -1,
+        };
+      }
+    }
+    return null;
+  }
+
+  function formatCoordLabel(pt, areaIdx) {
+    let txt = "X: " + Math.round(pt[0]) + "  Y: " + Math.round(pt[1]) + "  Z: " + Math.round(pt[2]);
+    if (areaIdx != null && areaIdx >= 0 && state.preview && state.preview.areas && areaIdx < state.preview.areas.length) {
+      const a = state.preview.areas[areaIdx];
+      const aid = a.id != null ? a.id : areaIdx;
+      const zTag = (a.zone_id != null && a.zone_id >= 0) ? (" Z" + a.zone_id) : "";
+      const wTag = (supportsWaterTiers() && Number(a.water_tier || 0) > 0) ? (" W" + Number(a.water_tier)) : "";
+      txt += "  [A" + aid + zTag + " " + stanceName(a.stance) + wTag + "]";
+    }
+    return txt;
+  }
+
+  function setCoordReadout(txt) {
+    state.lastCoordText = txt;
+    if (!state.coordFlashTimer) {
+      els.coordReadout.textContent = txt;
+    }
+  }
+
+  function copyTextFallback(txt) {
+    const ta = document.createElement("textarea");
+    ta.value = txt;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.left = "-9999px";
+    ta.style.top = "-9999px";
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand("copy");
+    } catch (_err) {
+      // Ignore if host blocks execCommand
+    }
+    document.body.removeChild(ta);
+  }
+
+  function copyCursorCoords(ptOverride) {
+    let pt = ptOverride;
+    if (!pt) {
+      if (state.cursorWorld) {
+        pt = [state.cursorWorld.x, state.cursorWorld.y, state.cursorWorld.z];
+      } else if (state.viewMode === "3d") {
+        pt = [state.cam3.tx, state.cam3.ty, state.cam3.tz];
+      } else {
+        const b = (state.preview && state.preview.bounds) || { zmin: 0, zmax: 0 };
+        const z = state.allFloors ? (Number(b.zmin || 0) + Number(b.zmax || 0)) * 0.5 : state.sliceZ;
+        pt = [state.cam.cx, state.cam.cy, z];
+      }
+    }
+    const txt = Math.round(pt[0]) + " " + Math.round(pt[1]) + " " + Math.round(pt[2]);
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      navigator.clipboard.writeText(txt).catch(function () {
+        copyTextFallback(txt);
+      });
+    } else {
+      copyTextFallback(txt);
+    }
+    const flashMsg = "Copied: " + txt;
+    els.coordReadout.textContent = flashMsg;
+    const sb = document.querySelector(".status-spacer");
+    if (sb) { sb.textContent = flashMsg; }
+    if (state.coordFlashTimer) {
+      clearTimeout(state.coordFlashTimer);
+    }
+    state.coordFlashTimer = setTimeout(function () {
+      state.coordFlashTimer = 0;
+      els.coordReadout.textContent = state.lastCoordText;
+      if (sb) { sb.textContent = "Ready"; }
+    }, 1200);
+  }
+
   // -----------------------------------------------------------------------
   // WebGL2 Initialization & Shaders
   // -----------------------------------------------------------------------
@@ -1324,6 +1555,11 @@
       uploadPosColBuffer(glState.grid, []);
       uploadPosColBuffer(glState.areaFill, []);
       uploadPosColBuffer(glState.areaEdge, []);
+      uploadPosColBuffer(glState.crouchFill, []);
+      uploadPosColBuffer(glState.crouchEdge, []);
+      uploadPosColBuffer(glState.waterFill, []);
+      uploadPosColBuffer(glState.tankLines, []);
+      uploadPointBuffer(glState.tankPts, []);
       uploadPosColBuffer(glState.portals, []);
       uploadPosColBuffer(glState.links, []);
       uploadPosColBuffer(glState.vantageLines, []);
@@ -1357,9 +1593,12 @@
     }
     uploadPosColBuffer(glState.grid, gridArr);
 
-    // 1. Navmesh Areas (poly_3d on fitted BNA planes + area edges + raycast tris)
+    // 1. Navmesh Areas (poly_3d on fitted BNA planes + area edges + crouch/water highlight + raycast tris)
     const fillArr = [];
     const edgeArr = [];
+    const crouchFillArr = [];
+    const crouchEdgeArr = [];
+    const waterFillArr = [];
     const areas = p.areas || [];
     for (let i = 0; i < areas.length; i++) {
       const a = areas[i];
@@ -1368,6 +1607,9 @@
         : (a.poly || []).map(function (xy) { return [xy[0], xy[1], Number(a.z || 0)]; });
       if (ring.length < 3) { continue; }
       const rgb = areaRgb(a, zmin, zmax);
+      const isCrouch = Number(a.stance || 0) >= 2;
+      const wTier = Number(a.water_tier || 0);
+      const wRgb = wTier > 0 ? waterTierRgb(wTier) : null;
       const fillAlpha = state.layers.sky ? 0.62 : 0.48;
       const v0 = ring[0];
       for (let j = 1; j < ring.length - 1; j++) {
@@ -1377,17 +1619,60 @@
         pushVert(fillArr, v1, rgb[0], rgb[1], rgb[2], fillAlpha);
         pushVert(fillArr, v2, rgb[0], rgb[1], rgb[2], fillAlpha);
         const triZ = Math.max(v0[2], v1[2], v2[2]);
-        glState.areaTris.push([v0, v1, v2, triZ]);
+        glState.areaTris.push([v0, v1, v2, triZ, i]);
+        if (isCrouch) {
+          pushVert(crouchFillArr, v0, 0.98, 0.64, 0.06, 0.68);
+          pushVert(crouchFillArr, v1, 0.98, 0.64, 0.06, 0.68);
+          pushVert(crouchFillArr, v2, 0.98, 0.64, 0.06, 0.68);
+        }
+        if (wRgb) {
+          pushVert(waterFillArr, v0, wRgb[0], wRgb[1], wRgb[2], 0.64);
+          pushVert(waterFillArr, v1, wRgb[0], wRgb[1], wRgb[2], 0.64);
+          pushVert(waterFillArr, v2, wRgb[0], wRgb[1], wRgb[2], 0.64);
+        }
       }
       const edgeCol = [rgb[0] * 0.68, rgb[1] * 0.68, rgb[2] * 0.68];
       for (let j = 0; j < ring.length; j++) {
         const pa = ring[j];
         const pb = ring[(j + 1) % ring.length];
         pushSeg(edgeArr, pa, pb, edgeCol, 0.85);
+        if (isCrouch) {
+          pushSeg(crouchEdgeArr, pa, pb, [1.0, 0.84, 0.22], 0.98);
+        }
       }
     }
     uploadPosColBuffer(glState.areaFill, fillArr);
     uploadPosColBuffer(glState.areaEdge, edgeArr);
+    uploadPosColBuffer(glState.crouchFill, crouchFillArr);
+    uploadPosColBuffer(glState.crouchEdge, crouchEdgeArr);
+    uploadPosColBuffer(glState.waterFill, waterFillArr);
+
+    // 1b. Tank Corridors (.bvt1, T4 only)
+    const tankLineArr = [];
+    const tankPtArr = [];
+    if (p.tanks && p.tanks.nodes && p.tanks.edges) {
+      const tNodes = p.tanks.nodes;
+      const tEdges = p.tanks.edges;
+      const tCol = [0.96, 0.62, 0.05];
+      for (let i = 0; i < tEdges.length; i++) {
+        const u = tNodes[tEdges[i][0]];
+        const v = tNodes[tEdges[i][1]];
+        if (!u || !v) { continue; }
+        pushSeg(
+          tankLineArr,
+          [u.pos[0], u.pos[1], u.pos[2] + 6.0],
+          [v.pos[0], v.pos[1], v.pos[2] + 6.0],
+          tCol,
+          0.95
+        );
+      }
+      for (let i = 0; i < tNodes.length; i++) {
+        const nd = tNodes[i];
+        tankPtArr.push(nd.pos[0], nd.pos[1], nd.pos[2] + 7.0, 0.98, 0.75, 0.14, 0.95, 7.0, 0.0);
+      }
+    }
+    uploadPosColBuffer(glState.tankLines, tankLineArr);
+    uploadPointBuffer(glState.tankPts, tankPtArr);
 
     // 2. One-Way Drop Portals
     const portalArr = [];
@@ -1709,6 +1994,63 @@
       gl.uniform1f(progs.color.uCutMargin, 6.0);
       gl.bindVertexArray(glState.areaEdge.vao);
       gl.drawArrays(gl.LINES, 0, glState.areaEdge.count);
+    }
+
+    // 4b. Crouch-Only Area Highlight (stance >= 2, high-contrast amber overlay)
+    if (state.layers.areas && state.layers.crouch && glState.crouchFill.count > 0) {
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.depthMask(false);
+      gl.useProgram(progs.color.p);
+      gl.uniformMatrix4fv(progs.color.uMVP, false, mvp);
+      gl.uniform1f(progs.color.uLift, 2.7);
+      gl.uniform1f(progs.color.uCutZ, cutZ);
+      gl.uniform1f(progs.color.uCutMargin, 6.0);
+      gl.bindVertexArray(glState.crouchFill.vao);
+      gl.drawArrays(gl.TRIANGLES, 0, glState.crouchFill.count);
+      gl.uniform1f(progs.color.uLift, 3.1);
+      gl.bindVertexArray(glState.crouchEdge.vao);
+      gl.drawArrays(gl.LINES, 0, glState.crouchEdge.count);
+    }
+
+    // 4c. Water Depth Tier Overlay (.bna v4 bits 3-4, T4 only)
+    if (state.layers.areas && state.layers.water && supportsWaterTiers() && glState.waterFill.count > 0) {
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.depthMask(false);
+      gl.useProgram(progs.color.p);
+      gl.uniformMatrix4fv(progs.color.uMVP, false, mvp);
+      gl.uniform1f(progs.color.uLift, 2.2);
+      gl.uniform1f(progs.color.uCutZ, cutZ);
+      gl.uniform1f(progs.color.uCutMargin, 5.0);
+      gl.bindVertexArray(glState.waterFill.vao);
+      gl.drawArrays(gl.TRIANGLES, 0, glState.waterFill.count);
+    }
+
+    // 4d. Tank Corridors (.bvt1, T4 only)
+    if (state.layers.tanks && supportsTankCorridors() && (glState.tankLines.count > 0 || glState.tankPts.count > 0)) {
+      if (glState.tankLines.count > 0) {
+        gl.disable(gl.BLEND);
+        gl.depthMask(true);
+        gl.useProgram(progs.color.p);
+        gl.uniformMatrix4fv(progs.color.uMVP, false, mvp);
+        gl.uniform1f(progs.color.uLift, 0.0);
+        gl.uniform1f(progs.color.uCutZ, cutZ);
+        gl.uniform1f(progs.color.uCutMargin, 32.0);
+        gl.bindVertexArray(glState.tankLines.vao);
+        gl.drawArrays(gl.LINES, 0, glState.tankLines.count);
+      }
+      if (glState.tankPts.count > 0) {
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        gl.depthMask(false);
+        gl.useProgram(progs.point.p);
+        gl.uniformMatrix4fv(progs.point.uMVP, false, mvp);
+        gl.uniform1f(progs.point.uCutZ, cutZ);
+        gl.uniform1f(progs.point.uCutMargin, 32.0);
+        gl.bindVertexArray(glState.tankPts.vao);
+        gl.drawArrays(gl.POINTS, 0, glState.tankPts.count);
+      }
     }
 
     // 5. One-Way Drop Portals
@@ -2150,10 +2492,10 @@
 
     if (is3D) {
       els.hintBar.textContent = state.cam3.fly
-        ? "Fly: L-Drag Look | WASD Move | E/Q Up-Down | Wheel Speed | F: Orbit | Shift+Click: Seed"
-        : "Orbit: L-Drag | Pan: R-Drag | Wheel: Zoom | Fly: F + WASD | Click Link: Toggle | Shift+Click: Seed";
+        ? "Fly: L-Drag Look | WASD Move | E/Q/C Up-Down | Wheel Speed | F: Orbit | Ctrl+C / Alt+Click: Copy"
+        : "Orbit: L-Drag | Pan: R-Drag | Wheel: Zoom | Fly: F + WASD | Click Link: Toggle | Ctrl+C / Alt+Click: Copy";
     } else {
-      els.hintBar.textContent = "Drag: Pan | Wheel: Zoom | Click Link: Toggle Disable | Shift+Click: Add Flood Seed";
+      els.hintBar.textContent = "Drag: Pan | Wheel: Zoom | Click Link: Toggle | Shift+Click: Add Seed | Ctrl+C / Alt+Click: Copy";
     }
     renderZControls();
   }
@@ -2177,7 +2519,15 @@
   function updateOverlayCounts() {
     const p = state.preview;
     const oc = (p && p.overlay_counts) || {};
-    const areasN = (p && p.areas) ? p.areas.length : (oc.areas || 0);
+    const areasList = (p && p.areas) ? p.areas : [];
+    const areasN = areasList.length || (oc.areas || 0);
+    let crouchN = 0;
+    let waterN = 0;
+    for (let i = 0; i < areasList.length; i++) {
+      if (Number(areasList[i].stance || 0) >= 2) { crouchN++; }
+      if (Number(areasList[i].water_tier || 0) > 0) { waterN++; }
+    }
+    const tankN = (p && p.tanks && p.tanks.nodes) ? p.tanks.nodes.length : (oc.tank_nodes || 0);
     const links = (p && p.links) ? p.links : [];
     const disabledSet = new Set(state.overrides.disabled_links || []);
     const counts = { drop: 0, pane: 0, mantle: 0, ladder: 0, jump: 0, disabled: 0 };
@@ -2187,6 +2537,9 @@
       counts[classifyLink(links[i])]++;
     }
     els.cntAreas.textContent = String(areasN);
+    els.cntCrouch.textContent = String(crouchN);
+    els.cntWater.textContent = String(waterN || oc.water_areas || 0);
+    els.cntTanks.textContent = String(tankN);
     if (state.mesh3d && state.mesh3d.index_count) {
       const tris = Math.floor(state.mesh3d.index_count / 3);
       els.cntMesh.textContent = tris >= 1000 ? ((tris / 1000).toFixed(1) + "k tri") : (tris + " tri");
@@ -2224,10 +2577,88 @@
     els.cntSeeds.textContent = String((state.overrides.extra_seed_points || []).length);
   }
 
+  function renderGameSelector(gamesList) {
+    if (!els.selGame || !Array.isArray(gamesList)) {
+      return;
+    }
+    const multi = gamesList.length > 1;
+    els.selGame.innerHTML = "";
+    gamesList.forEach(function (g) {
+      const opt = document.createElement("option");
+      opt.value = g.game_id;
+      opt.textContent = g.display_name || g.short_name || g.game_id;
+      els.selGame.appendChild(opt);
+    });
+    if (gamesList.some(function (g) { return g.game_id === state.activeGame; })) {
+      els.selGame.value = state.activeGame;
+    }
+    if (els.wrapSelGame) {
+      els.wrapSelGame.classList.toggle("hidden", !multi);
+    }
+    if (els.sepSelGame) {
+      els.sepSelGame.classList.toggle("hidden", !multi);
+    }
+  }
+
+  function applyGameProfile(prof) {
+    if (prof && prof.game_id) {
+      state.gameProfile = prof;
+      state.activeGame = prof.game_id;
+    }
+    const showWater = supportsWaterTiers();
+    const showTanks = supportsTankCorridors();
+    if (els.selGame) {
+      els.selGame.value = state.activeGame;
+    }
+    els.rowLayWater.classList.toggle("hidden", !showWater);
+    let optWater = els.selColorMode ? els.selColorMode.querySelector('option[value="water"]') : null;
+    if (showWater && !optWater && els.selColorMode) {
+      optWater = document.createElement("option");
+      optWater.value = "water";
+      optWater.textContent = "Color: Water Depth";
+      const uni = els.selColorMode.querySelector('option[value="uniform"]');
+      if (uni) {
+        els.selColorMode.insertBefore(optWater, uni);
+      } else {
+        els.selColorMode.appendChild(optWater);
+      }
+    } else if (!showWater && optWater) {
+      optWater.remove();
+    }
+    els.legWater.classList.toggle("hidden", !showWater);
+    els.rowLayTanks.classList.toggle("hidden", !showTanks);
+    els.legTank.classList.toggle("hidden", !showTanks);
+    if (!showWater && state.colorMode === "water") {
+      state.colorMode = "height";
+      els.selColorMode.value = "height";
+    }
+    const shortName = (state.gameProfile && state.gameProfile.short_name) || "MW3";
+    if (els.lblGameDir) {
+      els.lblGameDir.textContent = (state.gameProfile && state.gameProfile.game_dir_label)
+        || (shortName + " Game Folder (zone/<lang>/)");
+    }
+    if (els.setGameDir) {
+      els.setGameDir.placeholder = (state.gameProfile && state.gameProfile.game_dir_placeholder)
+        || "Steam\\steamapps\\common\\Call of Duty Modern Warfare 3";
+    }
+    if (els.btnSettings) {
+      els.btnSettings.title = "Configure Plutonium and " + shortName + " folders";
+    }
+  }
+
   function renderSettingsBadges() {
     const s = state.settings;
     if (!s) {
       return;
+    }
+    if (Array.isArray(s.games)) {
+      renderGameSelector(s.games);
+    }
+    if (s.game_profile) {
+      applyGameProfile(s.game_profile);
+    } else if (s.active_game) {
+      state.activeGame = s.active_game;
+      applyGameProfile(state.gameProfile);
     }
     els.pillDisk.textContent = "Disk: " + s.free_disk_gb + " GB free";
     els.pillDisk.className = "pill " + (s.free_disk_gb >= 5.0 ? "pill-ok" : "pill-danger");
@@ -2235,11 +2666,12 @@
     els.pillCache.textContent = "Cache: " + s.cache_size_mb + " MB";
     els.pillCache.className = "pill pill-muted";
 
+    const shortName = (state.gameProfile && state.gameProfile.short_name) || "MW3";
     if (s.game_running) {
-      els.pillGameStatus.textContent = "MW3 Running (Close to Bake)";
+      els.pillGameStatus.textContent = shortName + " Running (Close to Bake)";
       els.pillGameStatus.className = "pill pill-danger";
     } else {
-      els.pillGameStatus.textContent = "Game: Closed (Ready)";
+      els.pillGameStatus.textContent = shortName + ": Closed (Ready)";
       els.pillGameStatus.className = "pill pill-ok";
     }
   }
@@ -2392,6 +2824,93 @@
     });
   }
 
+  function renderSourcePill() {
+    const hasMap = Boolean(state.activeMap && state.preview);
+    if (!hasMap) {
+      els.readonlyBadge.classList.add("hidden");
+      return;
+    }
+    const meta = state.meta || {};
+    const src = meta.nav_source || (state.preview && state.preview.source) || (isReadOnly() ? "builtin" : "work");
+    const avail = Array.isArray(meta.available_sources) ? meta.available_sources : [];
+    const hasWork = avail.indexOf("work") !== -1;
+    const hasBuiltin = avail.indexOf("builtin") !== -1;
+    const hasCustom = avail.indexOf("custom") !== -1;
+    const isStale = Boolean(meta.is_stale_work);
+    const olderThanLive = Boolean(meta.older_than_live);
+    const workOlder = Boolean(meta.work_older_than_live);
+
+    const subDir = (state.gameProfile && state.gameProfile.storage_subdir) || state.activeGame;
+    const liveLabel = state.activeGame === "iw5"
+      ? "In-Game Live (bwded/data)"
+      : ("In-Game Live (" + subDir + "/botnav)");
+    let label = liveLabel;
+    let dotCls = "ro-dot ro-dot-live";
+    let warnPill = false;
+    let switchTarget = "";
+    let switchText = "";
+    let showDiscard = false;
+
+    if (src === "builtin") {
+      label = liveLabel;
+      dotCls = "ro-dot ro-dot-live";
+      if (hasWork) {
+        switchTarget = "work";
+        switchText = isStale ? "View Stale Cache" : "View Local Cache";
+      }
+      showDiscard = isStale;
+    } else if (src === "custom") {
+      if (olderThanLive) {
+        label = "In-Game Override (Older than Live)";
+        dotCls = "ro-dot ro-dot-warn";
+        warnPill = true;
+      } else {
+        label = "In-Game Override (usermaps)";
+        dotCls = "ro-dot ro-dot-custom";
+      }
+      if (hasBuiltin) {
+        switchTarget = "builtin";
+        switchText = "View Live";
+      } else if (hasWork) {
+        switchTarget = "work";
+        switchText = "View Local Cache";
+      }
+    } else {
+      dotCls = "ro-dot ro-dot-warn";
+      warnPill = true;
+      if (olderThanLive && meta.has_overrides) {
+        label = "Local Override (Older than Live)";
+      } else if (isStale || workOlder) {
+        label = "Local Work Cache (Older than Live)";
+      } else {
+        label = "Local Work Cache (Uninstalled)";
+      }
+      if (hasCustom) {
+        switchTarget = "custom";
+        switchText = "View Override";
+      } else if (hasBuiltin) {
+        switchTarget = "builtin";
+        switchText = "View Live";
+      }
+      showDiscard = isStale || (workOlder && !meta.has_overrides);
+    }
+
+    els.sourceDot.className = dotCls;
+    els.sourceBadgeText.textContent = label;
+    els.readonlyBadge.classList.toggle("source-warn", warnPill);
+    els.readonlyBadge.classList.remove("hidden");
+
+    if (switchTarget) {
+      els.btnSwitchSource.dataset.targetSource = switchTarget;
+      els.btnSwitchSource.textContent = switchText;
+      els.btnSwitchSource.classList.remove("hidden");
+    } else {
+      els.btnSwitchSource.dataset.targetSource = "";
+      els.btnSwitchSource.classList.add("hidden");
+    }
+    els.btnDiscardStaleCache.classList.toggle("hidden", !showDiscard);
+  }
+
   function renderInspector() {
     const hasMap = Boolean(state.activeMap);
     const meta = state.meta || {};
@@ -2401,24 +2920,27 @@
 
     const activeLabel = hasMap ? mapLabel(state.activeMap) : "";
     els.activeMapTitle.textContent = activeLabel || "No Map Selected";
-    els.readonlyBadge.classList.toggle("hidden", !(hasMap && state.preview && ro));
+    renderSourcePill();
 
     els.btnBakeMap.disabled = !hasMap;
     els.btnBakeMap.textContent = ro
       ? "Bake Custom Override"
       : (meta.has_preview ? "Re-Bake Map" : "Bake Map");
     els.btnSaveMap.disabled = ro || !(hasMap && (meta.has_all_shipping_work || meta.saved_to_map));
+    const staleRepack = Boolean(meta.repack_cache_stale);
     els.btnExportZip.disabled = ro || !(hasMap && (meta.has_all_shipping_work || meta.saved_to_map));
-    els.btnRepackLinks.disabled = ro || !(hasMap && meta.has_repack_cache);
-    els.btnClearLinks.disabled = ro || !(hasMap && (ov.disabled_links || []).length > 0);
-    els.btnAddFoliage.disabled = ro || !hasMap;
-    els.btnRepackFoliage.disabled = ro || !(hasMap && meta.has_repack_cache);
+    els.btnRepackLinks.disabled = ro || staleRepack || !(hasMap && meta.has_repack_cache);
+    els.btnClearLinks.disabled = ro || staleRepack || !(hasMap && (ov.disabled_links || []).length > 0);
+    els.btnAddFoliage.disabled = ro || staleRepack || !hasMap;
+    els.btnRepackFoliage.disabled = ro || staleRepack || !(hasMap && meta.has_repack_cache);
     els.btnAddSeed.disabled = ro || !hasMap;
     els.btnRebakeSeeds.disabled = ro || !hasMap;
 
     els.linkOverrideDesc.textContent = ro
       ? "Built-in shipped map (read-only). Click Bake Custom Override to customize links."
-      : "Click any link in 3D or 2D to disable or re-enable it (~0.3 s offline repack, zero server runs).";
+      : staleRepack
+        ? "Installed usermaps override is newer than local repack cache. Run Re-Bake Map before editing links."
+        : "Click any link in 3D or 2D to disable or re-enable it (~0.3 s offline repack, zero server runs).";
 
     // Persisted bake error banner for active map
     if (hasMap && meta.last_error) {
@@ -2456,16 +2978,40 @@
     // Readiness card
     if (!rd) {
       const oc = (state.preview && state.preview.overlay_counts) || {};
-      els.badgeReady.textContent = ro ? "BUILT-IN" : "UNBAKED";
-      els.badgeReady.className = "badge " + (ro ? "badge-builtin" : "badge-muted");
-      els.statSpawns.textContent = ro ? "Shipped" : "--";
+      const src = meta.nav_source || (state.preview && state.preview.source) || (ro ? "builtin" : "none");
+      const obbVal = meta.obbs_count != null ? meta.obbs_count : (oc.foliage != null ? oc.foliage : "--");
       els.statAreas.textContent = oc.areas != null ? (String(oc.areas) + " (" + (oc.portals || 0) + "p)") : "--";
       els.statLinks.textContent = oc.links != null ? String(oc.links) : "--";
-      els.statZonesObbs.textContent = (oc.zones != null ? String(oc.zones) : "--") + " / " + (oc.foliage != null ? String(oc.foliage) : "--");
-      els.statMetaStrip.textContent = ro ? "Shipped with Bot Warfare Reborn (Read-Only)" : "Cache: -- | Bake Time: --";
-      els.warnList.innerHTML = ro
-        ? "<div class='muted-note'>Pre-baked navmesh ships in plugins/bwded/data/. Inspecting live in 3D/2D!</div>"
-        : "<div class='muted-note'>Bake this map to generate a readiness report.</div>";
+      els.statZonesObbs.textContent = (oc.zones != null ? String(oc.zones) : "--") + " / " + String(obbVal);
+      if (ro || src === "builtin") {
+        els.badgeReady.textContent = "BUILT-IN";
+        els.badgeReady.className = "badge badge-builtin";
+        els.statSpawns.textContent = "Shipped";
+        els.statMetaStrip.textContent = "Shipped with Bot Warfare Reborn (Read-Only)";
+        const subDir = (state.gameProfile && state.gameProfile.storage_subdir) || state.activeGame;
+        const stockLoc = state.activeGame === "iw5"
+          ? "plugins/bwded/data/"
+          : ("storage/" + subDir + "/botnav/");
+        els.warnList.innerHTML = "<div class='muted-note'>Pre-baked navmesh ships in " + stockLoc + ". Inspecting live in 3D/2D!</div>";
+      } else if (src === "custom") {
+        els.badgeReady.textContent = "INSTALLED";
+        els.badgeReady.className = "badge badge-baked";
+        els.statSpawns.textContent = "Unchecked";
+        els.statMetaStrip.textContent = "Installed in usermaps/" + (state.activeMap || "") + "/botnav/";
+        els.warnList.innerHTML = "<div class='muted-note'>Viewing installed usermaps navmesh (no local readiness.json). Re-bake to run spawn checks.</div>";
+      } else if (state.preview) {
+        els.badgeReady.textContent = "LOCAL CACHE";
+        els.badgeReady.className = "badge badge-warn";
+        els.statSpawns.textContent = "Unchecked";
+        els.statMetaStrip.textContent = "Repack Cache: " + (meta.repack_cache_mb || 0) + " MB | No readiness.json";
+        els.warnList.innerHTML = "<div class='muted-note'>Viewing local work cache without a readiness report.</div>";
+      } else {
+        els.badgeReady.textContent = "UNBAKED";
+        els.badgeReady.className = "badge badge-muted";
+        els.statSpawns.textContent = "--";
+        els.statMetaStrip.textContent = "Cache: -- | Bake Time: --";
+        els.warnList.innerHTML = "<div class='muted-note'>Bake this map to generate a readiness report.</div>";
+      }
     } else {
       els.badgeReady.textContent = rd.ready ? "READY" : "NEEDS ATTENTION";
       els.badgeReady.className = "badge " + (rd.ready ? "badge-ready" : "badge-warn");
@@ -2696,6 +3242,10 @@
     }
     if (isReadOnly()) {
       showToast("Built-in shipped map is read-only. Click 'Bake Custom Override' to edit links.", "warn");
+      return;
+    }
+    if (state.meta && state.meta.repack_cache_stale) {
+      showToast("Local repack cache is older than the installed usermaps override. Run Re-Bake Map first before editing links.", "warn");
       return;
     }
     const cur = new Set(state.overrides.disabled_links || []);
@@ -3036,6 +3586,48 @@
     els.mapSearch.addEventListener("input", renderMapList);
     els.btnRefreshMaps.addEventListener("click", function () { refreshAll(true); });
 
+    // Multi-Game Switcher (shown only when >1 game adapter is registered)
+    els.selGame.addEventListener("change", async function (ev) {
+      const targetGame = ev.target.value;
+      const a = api();
+      if (!a || !a.set_game) { return; }
+      const res = await a.set_game(targetGame);
+      if (!res || !res.ok) {
+        els.selGame.value = state.activeGame;
+        showToast((res && res.error) || "Failed to switch game.", "err");
+        return;
+      }
+      state.activeMap = null;
+      state.preview = null;
+      state.readiness = null;
+      state.overrides = { disabled_links: [], extra_foliage_keywords: [], extra_seed_points: [] };
+      state.meta = null;
+      state.mesh3d = null;
+      state.propsMesh3d = null;
+      state.hoverLink = null;
+      state.hoverVantage = null;
+      uploadGrayboxMesh(null);
+      uploadPropsMesh(null);
+      if (res.profile) {
+        applyGameProfile(res.profile);
+      }
+      if (res.settings && res.settings.ok) {
+        state.settings = res.settings;
+        renderSettingsBadges();
+      }
+      state.maps = res.maps || [];
+      rebuild3DScene();
+      renderMapList();
+      renderZControls();
+      renderInspector();
+      renderActiveViewport();
+      if (state.maps.length > 0) {
+        await selectMap(state.maps[0].map);
+      }
+      const gName = (res.profile && res.profile.display_name) || targetGame.toUpperCase();
+      showToast("Switched to " + gName + " (" + state.maps.length + " maps).", "info");
+    });
+
     // View mode & camera buttons
     els.btnView3D.addEventListener("click", function () { setViewMode("3d"); });
     els.btnView2D.addEventListener("click", function () { setViewMode("2d"); });
@@ -3059,6 +3651,9 @@
       ["layAreaFill", "areaFill"],
       ["layEdges", "edges"],
       ["layPortals", "portals"],
+      ["layCrouch", "crouch"],
+      ["layWater", "water"],
+      ["layTanks", "tanks"],
       ["layMesh", "mesh"],
       ["layViewblockers", "viewblockers"],
       ["layLinks", "links"],
@@ -3143,9 +3738,17 @@
       renderActiveViewport();
     });
 
-    // Keyboard controls for 3D Fly/Orbit (F, V, WASD, E/Q/Space/C/Shift)
+    // Keyboard controls for 3D Fly/Orbit (F, V, WASD, E/Q/Space/C/Shift) + non-colliding Ctrl+C copy
     const MOVE_KEYS = new Set(["KeyW", "KeyA", "KeyS", "KeyD", "KeyQ", "KeyE", "KeyC", "Space", "ShiftLeft", "ShiftRight"]);
     window.addEventListener("keydown", function (ev) {
+      if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.code === "KeyC" && !isTypingTarget(ev)) {
+        const sel = window.getSelection ? window.getSelection().toString() : "";
+        if (!sel && state.preview) {
+          ev.preventDefault();
+          copyCursorCoords(null);
+          return;
+        }
+      }
       if (isTypingTarget(ev) || ev.ctrlKey || ev.altKey || ev.metaKey) {
         return;
       }
@@ -3256,6 +3859,97 @@
       render2D();
     }, { passive: false });
 
+    els.coordReadout.addEventListener("click", function () {
+      if (state.preview) {
+        copyCursorCoords(null);
+      }
+    });
+
+    els.btnSwitchSource.addEventListener("click", async function () {
+      const target = els.btnSwitchSource.dataset.targetSource;
+      if (!state.activeMap || !target) { return; }
+      const a = api();
+      if (!a || !a.set_map_source) { return; }
+      const res = await a.set_map_source(state.activeMap, target);
+      if (!res || !res.ok) {
+        showToast((res && res.error) || "Failed to switch nav source.", "err");
+        return;
+      }
+      state.activeMap = res.map;
+      state.preview = res.preview;
+      state.readiness = res.readiness;
+      state.overrides = res.overrides || { disabled_links: [], extra_foliage_keywords: [], extra_seed_points: [] };
+      state.meta = res.meta || {};
+      state.hoverLink = null;
+      state.hoverVantage = null;
+      rebuild3DScene();
+      renderZControls();
+      renderInspector();
+      renderActiveViewport();
+      showToast("Switched view to " + (els.sourceBadgeText.textContent || target) + ".", "info");
+    });
+
+    els.btnDiscardStaleCache.addEventListener("click", function () {
+      if (!state.activeMap) { return; }
+      openCacheModal();
+    });
+
+    function run3DHoverAt(sx, sy) {
+      if (state.viewMode !== "3d" || !state.preview) { return; }
+      const hitLk = findLinkAt3D(sx, sy);
+      const hitVn = hitLk ? null : findVantageAt3D(sx, sy);
+      const lkChanged = (hitLk ? hitLk.id : -1) !== (state.hoverLink ? state.hoverLink.id : -1);
+      const vnChanged = (hitVn ? hitVn.id : -1) !== (state.hoverVantage ? state.hoverVantage.id : -1);
+      state.hoverLink = hitLk;
+      state.hoverVantage = hitVn;
+      if (lkChanged) { rebuild3DLinks(); }
+      if (vnChanged) { rebuild3DScene(); }
+      if (lkChanged || vnChanged) { requestRender3D(); }
+      updateTooltip(sx, sy, hitLk, hitVn);
+      if (hitLk) {
+        const s = linkStart(hitLk);
+        state.cursorWorld = { x: s[0], y: s[1], z: s[2], areaIdx: -1 };
+        setCoordReadout(formatCoordLabel(s, -1));
+      } else if (hitVn) {
+        state.cursorWorld = { x: hitVn.pos[0], y: hitVn.pos[1], z: hitVn.pos[2], areaIdx: -1 };
+        setCoordReadout(formatCoordLabel(hitVn.pos, -1));
+      } else {
+        const hit = raycastHover3D(sx, sy);
+        if (hit && hit.pt) {
+          state.cursorWorld = { x: hit.pt[0], y: hit.pt[1], z: hit.pt[2], areaIdx: hit.areaIdx };
+          setCoordReadout(formatCoordLabel(hit.pt, hit.areaIdx));
+        } else {
+          const c = state.cam3;
+          setCoordReadout("X: " + Math.round(c.tx) + "  Y: " + Math.round(c.ty) + "  Z: " + Math.round(c.tz));
+        }
+      }
+    }
+
+    function schedule3DHover(sx, sy) {
+      const h = state.hover3d;
+      h.sx = sx;
+      h.sy = sy;
+      h.pending = true;
+      if (h.raf) { return; }
+      h.raf = requestAnimationFrame(function (now) {
+        h.raf = 0;
+        if (!h.pending) { return; }
+        if (now - h.lastTs < 28) {
+          h.raf = requestAnimationFrame(function (now2) {
+            h.raf = 0;
+            if (!h.pending) { return; }
+            h.pending = false;
+            h.lastTs = now2;
+            run3DHoverAt(h.sx, h.sy);
+          });
+          return;
+        }
+        h.pending = false;
+        h.lastTs = now;
+        run3DHoverAt(h.sx, h.sy);
+      });
+    }
+
     // Shared window mousemove & mouseup
     window.addEventListener("mousemove", function (ev) {
       const rect = els.canvasStage.getBoundingClientRect();
@@ -3293,24 +3987,7 @@
           return;
         }
         if (ev.target === els.canvas3D && sx >= 0 && sy >= 0 && sx <= rect.width && sy <= rect.height && state.preview) {
-          const hitLk = findLinkAt3D(sx, sy);
-          const hitVn = hitLk ? null : findVantageAt3D(sx, sy);
-          const lkChanged = (hitLk ? hitLk.id : -1) !== (state.hoverLink ? state.hoverLink.id : -1);
-          const vnChanged = (hitVn ? hitVn.id : -1) !== (state.hoverVantage ? state.hoverVantage.id : -1);
-          state.hoverLink = hitLk;
-          state.hoverVantage = hitVn;
-          if (lkChanged) { rebuild3DLinks(); }
-          if (vnChanged) { rebuild3DScene(); }
-          if (lkChanged || vnChanged) { requestRender3D(); }
-          updateTooltip(sx, sy, hitLk, hitVn);
-          if (hitLk) {
-            const s = linkStart(hitLk);
-            els.coordReadout.textContent = "X: " + Math.round(s[0]) + "  Y: " + Math.round(s[1]) + "  Z: " + Math.round(s[2]);
-          } else if (hitVn) {
-            els.coordReadout.textContent = "X: " + Math.round(hitVn.pos[0]) + "  Y: " + Math.round(hitVn.pos[1]) + "  Z: " + Math.round(hitVn.pos[2]);
-          } else {
-            els.coordReadout.textContent = "X: " + Math.round(c.tx) + "  Y: " + Math.round(c.ty) + "  Z: " + Math.round(c.tz);
-          }
+          schedule3DHover(sx, sy);
         }
         return;
       }
@@ -3329,8 +4006,11 @@
       }
       if (ev.target === els.canvas && sx >= 0 && sy >= 0 && sx <= rect.width && sy <= rect.height && state.preview) {
         const wpt = screenToWorld(sx, sy, rect.width, rect.height);
+        const b = (state.preview && state.preview.bounds) || { zmin: 0, zmax: 0 };
+        const zVal = state.allFloors ? (Number(b.zmin || 0) + Number(b.zmax || 0)) * 0.5 : state.sliceZ;
+        state.cursorWorld = { x: wpt.x, y: wpt.y, z: zVal, areaIdx: -1 };
         const zDisp = state.allFloors ? "--" : String(Math.round(state.sliceZ));
-        els.coordReadout.textContent = "X: " + Math.round(wpt.x) + "  Y: " + Math.round(wpt.y) + "  Z: " + zDisp;
+        setCoordReadout("X: " + Math.round(wpt.x) + "  Y: " + Math.round(wpt.y) + "  Z: " + zDisp);
         const hit = findLinkAt2D(sx, sy);
         const changed = (hit ? hit.id : -1) !== (state.hoverLink ? state.hoverLink.id : -1);
         state.hoverLink = hit;
@@ -3352,7 +4032,12 @@
           const sx = ev.clientX - rect.left;
           const sy = ev.clientY - rect.top;
           if (sx >= 0 && sy >= 0 && sx <= rect.width && sy <= rect.height) {
-            if (ev.shiftKey) {
+            if (ev.altKey) {
+              const hit = raycastHover3D(sx, sy);
+              if (hit && hit.pt) {
+                copyCursorCoords(hit.pt);
+              }
+            } else if (ev.shiftKey) {
               const hitPt = raycastWorldPoint(sx, sy);
               if (hitPt) {
                 addSeedPoint(hitPt[0], hitPt[1], hitPt[2]);
@@ -3378,7 +4063,13 @@
         const sx = ev.clientX - rect.left;
         const sy = ev.clientY - rect.top;
         if (sx >= 0 && sy >= 0 && sx <= rect.width && sy <= rect.height) {
-          if (ev.shiftKey) {
+          if (ev.altKey) {
+            const wpt = screenToWorld(sx, sy, rect.width, rect.height);
+            const z = state.allFloors
+              ? Math.round(((state.preview.bounds.zmin || 0) + (state.preview.bounds.zmax || 0)) * 0.5)
+              : state.sliceZ;
+            copyCursorCoords([wpt.x, wpt.y, z]);
+          } else if (ev.shiftKey) {
             const wpt = screenToWorld(sx, sy, rect.width, rect.height);
             const z = state.allFloors
               ? Math.round(((state.preview.bounds.zmin || 0) + (state.preview.bounds.zmax || 0)) * 0.5)
@@ -3479,13 +4170,139 @@
       }
     });
 
-    els.btnCleanCache.addEventListener("click", async function () {
-      const res = await api().clear_temp_cache();
+    function closeCacheModal() {
+      els.cacheModal.classList.add("hidden");
+    }
+
+    async function openCacheModal() {
+      const a = api();
+      if (a && a.get_settings) {
+        try {
+          const st = await a.get_settings();
+          if (st && st.ok) {
+            state.settings = st;
+            renderSettingsBadges();
+          }
+        } catch (_err) {
+          // Keep cached settings if refresh fails
+        }
+      }
+      const s = state.settings || {};
+      const mapCount = Number(s.cache_map_count || 0);
+      const cacheMb = s.cache_size_mb != null ? s.cache_size_mb : 0;
+      const baking = Boolean(state.baking || state.bakePollId);
+      const hasMap = Boolean(state.activeMap);
+      const meta = state.meta || {};
+      const hasMapCache = Boolean(hasMap && meta.has_work_cache);
+      const mapMb = meta.work_cache_mb != null ? meta.work_cache_mb : 0;
+
+      els.cacheWorkRootPath.textContent = s.work_root || "(unknown work folder)";
+      els.cacheAllStats.textContent = mapCount + (mapCount === 1 ? " local map folder" : " local map folders")
+        + " (" + cacheMb + " MB total)";
+      els.cacheAllWarn.textContent =
+        "Warning: Clearing all cache permanently deletes the entire work folder below and wipes ALL "
+        + (mapCount > 0 ? (mapCount + " maps' ") : "maps' ")
+        + "local work folders (local bakes, repack caches, preview meshes, and any unsaved link, foliage, or seed edits).";
+
+      if (!hasMap) {
+        els.cacheActiveInfo.textContent = "No map selected. Pick a map to clear a single map's work folder.";
+        els.cacheActiveWarn.classList.add("hidden");
+        els.btnClearMapCache.textContent = "Clear This Map Only";
+        els.btnClearMapCache.disabled = true;
+      } else if (!hasMapCache) {
+        els.cacheActiveInfo.textContent = mapLabel(state.activeMap) + " has no local work cache to clear.";
+        els.cacheActiveWarn.classList.add("hidden");
+        els.btnClearMapCache.textContent = "Clear " + state.activeMap + " Only";
+        els.btnClearMapCache.disabled = true;
+      } else {
+        els.cacheActiveInfo.textContent =
+          mapLabel(state.activeMap) + " (" + mapMb
+          + " MB): permanently deletes this map's local work folder (local bake, repack cache, preview mesh, and local overrides). Sibling maps stay untouched.";
+        const ov = state.overrides || {};
+        const nLinks = (ov.disabled_links || []).length;
+        const nFol = (ov.extra_foliage_keywords || []).length;
+        const nSeeds = (ov.extra_seed_points || []).length;
+        const ovParts = [];
+        if (nLinks > 0) { ovParts.push(nLinks + (nLinks === 1 ? " disabled link" : " disabled links")); }
+        if (nFol > 0) { ovParts.push(nFol + (nFol === 1 ? " foliage keyword" : " foliage keywords")); }
+        if (nSeeds > 0) { ovParts.push(nSeeds + (nSeeds === 1 ? " extra seed" : " extra seeds")); }
+        const unsavedBake = Boolean(meta.has_all_shipping_work && !meta.saved_to_map);
+        const hasUnsaved = Boolean(meta.unsaved_changes || unsavedBake || (!meta.saved_to_map && ovParts.length > 0));
+        if (hasUnsaved) {
+          const detail = ovParts.length > 0 ? (" (" + ovParts.join(", ") + ")") : "";
+          els.cacheActiveWarn.textContent =
+            "Unsaved work on " + mapLabel(state.activeMap) + detail
+            + ": local bake or edits have not been saved to usermaps yet and will be permanently lost if you clear this map's cache. Click Save to Map Folder first to keep them.";
+          els.cacheActiveWarn.classList.remove("hidden");
+        } else {
+          els.cacheActiveWarn.classList.add("hidden");
+        }
+        els.btnClearMapCache.textContent = "Clear " + state.activeMap + " Only (" + mapMb + " MB)";
+        els.btnClearMapCache.disabled = baking;
+      }
+
+      els.btnClearAllCache.textContent = mapCount > 0
+        ? ("Wipe All " + mapCount + " Maps (" + cacheMb + " MB)")
+        : "Wipe All Maps' Cache";
+      els.btnClearAllCache.disabled = baking;
+      els.cacheBakeWarn.classList.toggle("hidden", !baking);
+      els.cacheModal.classList.remove("hidden");
+    }
+
+    els.btnCleanCache.addEventListener("click", function () {
+      openCacheModal();
+    });
+
+    els.btnCloseCache.addEventListener("click", closeCacheModal);
+    els.btnCancelCache.addEventListener("click", closeCacheModal);
+
+    els.btnClearMapCache.addEventListener("click", async function () {
+      if (!state.activeMap) { return; }
+      const targetMap = state.activeMap;
+      const label = mapLabel(targetMap);
+      els.btnClearMapCache.disabled = true;
+      els.btnClearAllCache.disabled = true;
+      const res = await api().clear_map_cache(targetMap);
+      closeCacheModal();
       if (res && res.ok) {
-        showToast("Cleared temp cache (" + res.freed_mb + " MB freed).", "ok");
+        showToast("Cleared local cache for " + label + " (" + res.freed_mb + " MB freed).", "ok");
+        state.mesh3d = null;
+        state.propsMesh3d = null;
+        uploadGrayboxMesh(null);
+        uploadPropsMesh(null);
+        await refreshAll(true);
+        const stillListed = state.maps.some(function (m) { return m.map === targetMap; });
+        if (stillListed) {
+          await selectMap(targetMap);
+        } else {
+          state.activeMap = null;
+          state.preview = null;
+          state.readiness = null;
+          state.meta = null;
+          rebuild3DScene();
+          renderInspector();
+          renderActiveViewport();
+        }
+      } else {
+        showToast((res && res.error) || "Clear map cache failed.", "err");
+      }
+    });
+
+    els.btnClearAllCache.addEventListener("click", async function () {
+      els.btnClearMapCache.disabled = true;
+      els.btnClearAllCache.disabled = true;
+      const res = await api().clear_temp_cache();
+      closeCacheModal();
+      if (res && res.ok) {
+        const n = res.cleared_maps != null ? res.cleared_maps : 0;
+        const msg = n > 0
+          ? ("Cleared temp cache for all " + n + " map(s) (" + res.freed_mb + " MB freed).")
+          : ("Cleared temp cache (" + res.freed_mb + " MB freed).");
+        showToast(msg, "ok");
         state.activeMap = null;
         state.preview = null;
         state.readiness = null;
+        state.meta = null;
         state.mesh3d = null;
         state.propsMesh3d = null;
         uploadGrayboxMesh(null);
@@ -3504,7 +4321,7 @@
       const s = state.settings || {};
       els.setPlutDir.value = s.plutonium_dir || "";
       els.setGameDir.value = s.game_dir || "";
-      els.setWorkRoot.value = s.work_root || "";
+      els.setWorkRoot.value = s.base_work_root || s.work_root || "";
       els.hintPlutDir.textContent = s.plutonium_ok ? "Detected OK" : (s.plutonium_error || "");
       els.hintGameDir.textContent = s.game_ok ? "Detected OK" : (s.game_error || "");
       refreshUpdateStatus().then(function (u) {
@@ -3787,13 +4604,15 @@
       "winTitleDrag", "btnWinMin", "btnWinMax", "btnWinClose", "winResizeGrip",
       "brandVer", "activeMapTitle", "pillGameStatus", "pillDisk", "pillCache",
       "btnSettings", "btnCleanCache", "btnSaveMap", "btnExportZip", "btnUpdateAvailable",
+      "wrapSelGame", "sepSelGame", "selGame", "rowLayWater", "rowLayTanks", "legWater", "legTank", "lblGameDir",
       "mapSearch", "btnRefreshMaps", "mapList", "btnBakeMap", "btnBakeAllUnbaked",
       "btnView3D", "btnView2D", "btnFlyToggle", "flySpeedPill", "btnToggleLayers", "selColorMode",
       "errorBanner", "errorBannerTitle", "errorBannerMsg", "errorBannerPath",
       "errorBannerLog", "btnToggleErrorLog", "btnDismissError",
       "coordReadout", "btnZoomOut", "btnZoomIn", "btnResetView",
-      "canvasStage", "readonlyBadge", "overlayDrawer", "legendBar", "hintBar", "canvasTooltip",
-      "cntAreas", "cntMesh", "cntViewblockers", "cntLinks", "cntLkDrop", "cntLkPane", "cntLkMantle",
+      "canvasStage", "readonlyBadge", "sourceDot", "sourceBadgeText", "btnSwitchSource", "btnDiscardStaleCache",
+      "overlayDrawer", "legendBar", "hintBar", "canvasTooltip",
+      "cntAreas", "cntCrouch", "cntWater", "cntTanks", "cntMesh", "cntViewblockers", "cntLinks", "cntLkDrop", "cntLkPane", "cntLkMantle",
       "cntLkLadder", "cntLkJump", "cntLkDisabled", "cntVantages", "cntZones",
       "cntSky", "cntFoliage", "cntSpawns", "cntSeeds",
       "unbakedOverlay", "unbakedTitle", "unbakedDesc",
@@ -3814,6 +4633,9 @@
       "updateUrlLink", "updateSummaryText", "updateBakeWarn", "updateLoopWarn",
       "updateProgressWrap", "updateProgressMsg", "updateProgressPct", "updateProgressFill",
       "updateErrorText", "btnUpdateDisable", "btnUpdateSkip", "btnUpdateNotNow", "btnUpdateApply",
+      "cacheModal", "btnCloseCache", "btnCancelCache", "cacheActiveBox", "cacheActiveInfo",
+      "cacheActiveWarn", "cacheAllWarn", "cacheAllStats", "cacheWorkRootPath", "cacheBakeWarn",
+      "btnClearMapCache", "btnClearAllCache",
       "toastStack",
     ].forEach(function (id) {
       els[id] = $(id);

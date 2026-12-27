@@ -169,12 +169,20 @@ def repack_from_overrides(
     overrides_path: Path,
     *,
     ff_path: Path | None = None,
+    game_id: str | None = None,
+    plut_dir: Path | None = None,
+    game_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Apply botnav_overrides.json completely offline using repack_cache.npz (0 nhost, 0 server)."""
+    """Apply botnav_overrides.json completely offline using repack_cache.npz (0 nhost, 0 server).
+
+    Routes foliage keyword repacking through GameBakerAdapter.repack_bvo1_with_keywords() so
+    MW3 (IW5) and WaW (T4) use their own native fastfile extractors (T4 never touches iw5ff),
+    preserves .bna v4 water-tier bits & .btc1 v2 hazards, and validates optional .bvt1 sidecars.
+    """
     import bake_btz
     import bnm1
     import btz as btz_mod
-    import extract_bvo1
+    import games as games_mod
     import pipeline
 
     t0 = time.perf_counter()
@@ -189,11 +197,14 @@ def repack_from_overrides(
     extra_foliage = [str(k).strip() for k in (ov.get("extra_foliage_keywords") or ()) if str(k).strip()]
     extra_seeds = [[float(v) for v in p] for p in (ov.get("extra_seed_points") or ())]
 
-    z = np.load(cache_p, allow_pickle=False)
-    meta = json.loads(z["meta_json"].tobytes().decode("utf-8"))
-    base_bna_bytes = z["base_bna_raw"].tobytes()
-    vis_base_q = z["vis_base_q"].copy()
+    with np.load(cache_p, allow_pickle=False) as z:
+        meta = json.loads(z["meta_json"].tobytes().decode("utf-8"))
+        base_bna_bytes = z["base_bna_raw"].tobytes()
+        vis_base_q = z["vis_base_q"].copy()
     mapname = str(meta["map"])
+    eff_game = games_mod.normalize_game_id(game_id or meta.get("game") or "iw5")
+    adapter = games_mod.get_game(eff_game)
+    prof = adapter.profile
     kept_links = meta["kept_links"]
     auto_disabled = {int(i) for i in (meta.get("auto_disabled_links") or ())}
     eff_disabled = disabled_links | auto_disabled
@@ -202,14 +213,14 @@ def repack_from_overrides(
     applied_seeds = meta.get("applied_extra_seeds") or []
     requires_floor_rebake = extra_seeds != applied_seeds and len(extra_seeds) > 0
 
-    bna_p = out_dir / f"{mapname}.bna"
-    bnm1_p = out_dir / f"{mapname}.bnm1"
-    bvo1_p = out_dir / f"{mapname}.bvo1"
-    btz_p = out_dir / f"{mapname}.btz"
-    btc1_p = out_dir / f"{mapname}.btc1"
-    bsk1_p = out_dir / f"{mapname}.bsk1"
+    bna_p = out_dir / prof.file_name_for_ext(mapname, ".bna")
+    bnm1_p = out_dir / prof.file_name_for_ext(mapname, ".bnm1")
+    bvo1_p = out_dir / prof.file_name_for_ext(mapname, ".bvo1")
+    btz_p = out_dir / prof.file_name_for_ext(mapname, ".btz")
+    btc1_p = out_dir / prof.file_name_for_ext(mapname, ".btc1")
+    bsk1_p = out_dir / prof.file_name_for_ext(mapname, ".bsk1")
 
-    # 1. Repack .bna v4 on frozen areas/portals/cells + .bnm1
+    # 1. Repack .bna v4 on frozen areas/portals/cells (preserves v4 water-tier bits!) + .bnm1
     t_bna0 = time.perf_counter()
     new_bna_bytes, active_links = filter_bna_v4_links(base_bna_bytes, kept_links, eff_disabled)
     bna_p.write_bytes(new_bna_bytes)
@@ -218,13 +229,21 @@ def repack_from_overrides(
     bnm1_p.write_bytes(new_bnm1_bytes)
     t_bna = time.perf_counter() - t_bna0
 
-    # 2. If extra_foliage_keywords provided (or .bvo1 missing), rebuild .bvo1 + re-fold cached rays!
+    # 2. If extra_foliage_keywords provided (or .bvo1 missing), rebuild .bvo1 via game adapter + re-fold cached rays!
     t_bvo0 = time.perf_counter()
     rebuilt_bvo1 = False
     if extra_foliage or not bvo1_p.is_file():
-        eff_ff = Path(ff_path).resolve() if ff_path is not None else Path(meta["ff_path"])
-        raw_obbs, bvo1_meta = pipeline._extract_bvo1_with_keywords(mapname, eff_ff, extra_foliage)
-        bvo1_bytes = extract_bvo1.pack_bvo1(mapname, raw_obbs, source_ff_tag=int(bvo1_meta.get("source_ff_tag", 0)))
+        meta_ff = Path(meta["ff_path"]) if meta.get("ff_path") else None
+        eff_ff = Path(ff_path).resolve() if ff_path is not None else meta_ff
+        bvo1_bytes, _bvo1_meta = adapter.repack_bvo1_with_keywords(
+            mapname,
+            out_dir,
+            extra_foliage,
+            ff_path=eff_ff,
+            bna_path=bna_p,
+            plut_dir=plut_dir,
+            game_dir=game_dir,
+        )
         bvo1_p.write_bytes(bvo1_bytes)
         obbs = btz_mod.read_bvo1_bytes(bvo1_bytes, expected_map=mapname)["obbs"]
         rebuilt_bvo1 = True
@@ -318,6 +337,16 @@ def repack_from_overrides(
         )
     t_stamp = time.perf_counter() - t_st0
 
+    # 4b. Preserve & re-validate optional .bvt1 tank corridor sidecar (T4 tank maps)
+    bvt1_preserved = False
+    if prof.supports_tank_corridors:
+        bvt1_p = prof.resolve_file_for_ext(out_dir, mapname, ".bvt1")
+        if bvt1_p is not None and bvt1_p.is_file():
+            import bake_tank
+
+            bake_tank.read_bvt1(bvt1_p.read_bytes())
+            bvt1_preserved = True
+
     # 5. Refresh preview_2d.json and readiness.json disabled flags
     prev_p = out_dir / "preview_2d.json"
     if prev_p.is_file():
@@ -337,8 +366,10 @@ def repack_from_overrides(
     hdr_bna = areafile.HEADER.unpack_from(new_bna_bytes, 0)
     return {
         "map": mapname,
+        "game": eff_game,
         "requires_floor_rebake": requires_floor_rebake,
         "rebuilt_bvo1": rebuilt_bvo1,
+        "bvt1_preserved": bvt1_preserved,
         "obbs_count": len(obbs),
         "area_count": int(hdr_bna[7]),
         "portal_count": int(hdr_bna[9]),
@@ -363,8 +394,9 @@ def main() -> int:
     ap.add_argument("--dir", required=True, type=Path, help="Map output directory containing repack_cache.npz")
     ap.add_argument("--overrides", required=True, type=Path, help="Path to botnav_overrides.json")
     ap.add_argument("--ff", type=Path, default=None, help="Optional explicit <map>.ff path")
+    ap.add_argument("--game", default=None, help="Game id (iw5 or t4; defaults to cache metadata)")
     args = ap.parse_args()
-    res = repack_from_overrides(args.dir, args.overrides, ff_path=args.ff)
+    res = repack_from_overrides(args.dir, args.overrides, ff_path=args.ff, game_id=args.game)
     print(json.dumps(res, indent=2))
     return 0
 

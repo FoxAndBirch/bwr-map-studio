@@ -170,8 +170,33 @@ def check_free_disk_gb(
 # ---------------------------------------------------------------------------
 # Auto-Discovery (Plutonium Dir, Steam/IW5 Game Dir across all zone/<lang>/)
 # ---------------------------------------------------------------------------
-def discover_plutonium_dir(override: Path | None = None) -> Path:
-    """Locate the Plutonium directory containing bin/plutonium-bootstrapper-win32.exe."""
+_PLUTONIUM_GAME_EXES: dict[str, tuple[str, ...]] = {
+    "iw5": ("iw5mp.exe",),
+    "t4": ("t4mp.exe",),
+}
+_ALL_PLUTONIUM_GAME_EXES: tuple[str, ...] = ("iw5mp.exe", "t4mp.exe")
+
+
+def discover_plutonium_dir(
+    override: Path | None = None,
+    *,
+    game_id: str | None = None,
+    required_exes: tuple[str, ...] | list[str] | None = None,
+) -> Path:
+    """Locate the Plutonium directory containing bin/plutonium-bootstrapper-win32.exe and a game exe.
+
+    When ``game_id`` (e.g. ``'iw5'`` or ``'t4'``) or ``required_exes`` is supplied, requires one of
+    that game's executables under ``games/``. When omitted, accepts any supported Plutonium game
+    executable (``iw5mp.exe`` or ``t4mp.exe``) so WaW-only installs work cleanly.
+    """
+    if required_exes is not None:
+        check_exes = tuple(required_exes)
+    elif game_id is not None:
+        gid = str(game_id).strip().lower()
+        check_exes = _PLUTONIUM_GAME_EXES.get(gid, _ALL_PLUTONIUM_GAME_EXES)
+    else:
+        check_exes = _ALL_PLUTONIUM_GAME_EXES
+
     cands: list[Path] = []
     if override is not None:
         cands.append(Path(override))
@@ -181,14 +206,17 @@ def discover_plutonium_dir(override: Path | None = None) -> Path:
             cands.append(Path(local) / "Plutonium")
     for c in cands:
         p = c.resolve()
-        if (p / "bin" / "plutonium-bootstrapper-win32.exe").is_file() and (p / "games" / "iw5mp.exe").is_file():
+        if (p / "bin" / "plutonium-bootstrapper-win32.exe").is_file() and any(
+            (p / "games" / exe).is_file() for exe in check_exes
+        ):
             return p
+    exe_desc = " or ".join(f"games/{exe}" for exe in check_exes)
     if override is not None:
         raise CaptureError(
-            f"Invalid --plutonium-dir {override}: missing bin/plutonium-bootstrapper-win32.exe or games/iw5mp.exe."
+            f"Invalid --plutonium-dir {override}: missing bin/plutonium-bootstrapper-win32.exe or {exe_desc}."
         )
     raise CaptureError(
-        "Could not find Plutonium installation at %LOCALAPPDATA%\\Plutonium. Pass --plutonium-dir <path>."
+        f"Could not find Plutonium installation at %LOCALAPPDATA%\\Plutonium ({exe_desc}). Pass --plutonium-dir <path>."
     )
 
 

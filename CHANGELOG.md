@@ -4,6 +4,20 @@ All notable user-facing changes to **BWR Map Studio** for Call of Duty: Modern W
 
 ---
 
+## v1.0.3: Stair-Overhang Crouch Cleanup, Drop-Lip Guard & Studio Inspector Polish
+
+### Navigation & Baker Improvements
+- **Stair-Overhang Crouch-Fringe Cleanup (`polyfilter.py`):** Automatically peels redundant 1–2 cell sloped crouch slivers beside standing staircases while preserving flat crouch vents/tunnels, multi-cell soffit ramps, thick alcoves, protected spawn anchors, and one-way drops.
+- **2-Part Deep Drop-Lip Clearance Guard (`layer1_bake.py`):** Evaluates deep (`> 36 u`) drop links with a standing-hull landing shaft plus a `24 u` horizontal push past takeoff, rejecting roof-lip/wall V-notches while rescuing clean walk-off ledge and window drops.
+- **Snapped Spawn Anchor Protection:** Persists snapped spawn coordinates during floor discovery so floating spawn entities stay cleanly protected from navmesh pruning.
+
+### Studio GUI & Cache Improvements
+- **Baker-Clean Live Source Precedence & Stale-Cache Guard:** Built-in and custom maps resolve their active shipping source cleanly, prevent stale cache files from masking fresh bakes, and show an honest pending readiness state instead of fabricating 100% ready before verification.
+- **Clear Cache Confirmation Modal (`#cacheModal`):** Safely clears per-map workspace caches with an explicit confirmation modal and zero unintended deletes.
+- **3D Cursor Coordinates & Crouch Area Visualization:** Displays live 3D cursor world coordinates (with `Ctrl+C` / `Alt+Click` copy without interfering with `C` camera controls) and adds amber **Crouch Areas** highlighting plus a **Color: Stance** inspector mode.
+
+---
+
 ## v1.0.2: MW3 Reachability, Staircase & Rebake Pipeline Improvements
 
 ### Navigation & Floor Discovery

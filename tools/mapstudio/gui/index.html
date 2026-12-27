@@ -28,8 +28,15 @@
       </div>
       <div class="win-toolbar">
         <div class="topbar-actions">
+          <label class="tb-game-wrap hidden" id="wrapSelGame" for="selGame" title="Switch active Plutonium game">
+            <span class="tb-game-lbl">Game:</span>
+            <select id="selGame" class="select-xs game-select" aria-label="Active Game">
+              <option value="iw5">MW3 (IW5)</option>
+            </select>
+          </label>
+          <span class="tb-sep hidden" id="sepSelGame" aria-hidden="true"></span>
           <button class="btn btn-ghost" id="btnSettings" title="Configure Plutonium and MW3 folders">Folders...</button>
-          <button class="btn btn-ghost" id="btnCleanCache" title="Clear temporary BWRMapStudio work cache">Clear Cache</button>
+          <button class="btn btn-ghost" id="btnCleanCache" title="Clear local work cache for the active map or all maps">Clear Cache...</button>
           <span class="tb-sep" aria-hidden="true"></span>
           <button class="btn btn-secondary" id="btnSaveMap" disabled title="Copy all 6 validated files into usermaps/<map>/botnav/">Save to Map Folder</button>
           <button class="btn btn-primary" id="btnExportZip" disabled title="Export player-ready ZIP with all 6 shipping files + INSTALL.txt">Export .zip...</button>
@@ -70,11 +77,12 @@
               <option value="height">Color: Height</option>
               <option value="zone">Color: BTZ Zone</option>
               <option value="sky">Color: Sky Vis</option>
+              <option value="stance">Color: Stance</option>
               <option value="uniform">Color: Uniform</option>
             </select>
           </div>
           <div class="view-group">
-            <span class="coord-readout" id="coordReadout">X: --  Y: --  Z: --</span>
+            <span class="coord-readout" id="coordReadout" title="Click, Alt+Click viewport, or press Ctrl+C to copy X Y Z">X: --  Y: --  Z: --</span>
             <button class="btn btn-xs" id="btnZoomOut" title="Zoom out">-</button>
             <button class="btn btn-xs" id="btnZoomIn" title="Zoom in">+</button>
             <button class="btn btn-xs" id="btnResetView" title="Fit map to view">Fit</button>
@@ -103,9 +111,12 @@
           <canvas id="mapCanvasHud" class="viewport-canvas hud-canvas"></canvas>
           <canvas id="mapCanvas" class="viewport-canvas hidden"></canvas>
 
-          <!-- Subtle Built-in Shipped Map Read-Only Badge -->
-          <div class="readonly-badge hidden" id="readonlyBadge" title="Shipped Bot Warfare Reborn navmesh inspected in read-only mode. Click Bake Custom Override to build editable local overrides.">
-            <span class="ro-dot"></span>Built-in Shipped Map (Read-Only)
+          <!-- Navmesh Source Pill & Switcher (Built-in Shipped Map (Read-Only) / In-Game Override / Local Work Cache) -->
+          <div class="readonly-badge hidden" id="readonlyBadge" title="Active navmesh inspection source">
+            <span class="ro-dot ro-dot-live" id="sourceDot"></span>
+            <span id="sourceBadgeText">In-Game Live (bwded/data)</span>
+            <button class="btn btn-xs btn-secondary hidden" id="btnSwitchSource" title="Switch between In-Game Live and Local Work Cache">View Local Cache</button>
+            <button class="btn btn-xs btn-danger hidden" id="btnDiscardStaleCache" title="Delete this map's stale local work cache folder">Discard Cache</button>
           </div>
 
           <!-- Floating Navviewer Overlay Drawer (Win95 Tool Palette) -->
@@ -120,6 +131,9 @@
                   <label class="ov-mini"><input type="checkbox" id="layEdges" checked><span>Edges</span></label>
                   <label class="ov-mini"><input type="checkbox" id="layPortals" checked><span class="sw sw-portal"></span><span>1-Way Drops</span></label>
                 </div>
+                <label class="ov-row"><input type="checkbox" id="layCrouch" checked><span class="sw sw-crouch"></span><span>Crouch Areas</span><span class="ov-cnt" id="cntCrouch">0</span></label>
+                <label class="ov-row hidden" id="rowLayWater"><input type="checkbox" id="layWater"><span class="sw sw-water"></span><span>Water Depth (.bna)</span><span class="ov-cnt" id="cntWater">0</span></label>
+                <label class="ov-row hidden" id="rowLayTanks"><input type="checkbox" id="layTanks" checked><span class="sw sw-tank"></span><span>Tank Corridors (.bvt1)</span><span class="ov-cnt" id="cntTanks">0</span></label>
                 <label class="ov-row"><input type="checkbox" id="layMesh" checked><span class="sw sw-mesh"></span><span>3D Graybox Mesh</span><span class="ov-cnt" id="cntMesh">--</span></label>
                 <label class="ov-row"><input type="checkbox" id="layViewblockers" checked><span class="sw sw-viewblocker"></span><span>Props &amp; Viewblockers</span><span class="ov-cnt" id="cntViewblockers">--</span></label>
               </div>
@@ -150,6 +164,9 @@
           </div>
 
           <div class="legend-bar" id="legendBar">
+            <span class="leg-item"><i class="sw sw-crouch"></i>Crouch</span>
+            <span class="leg-item hidden" id="legWater"><i class="sw sw-water"></i>Water</span>
+            <span class="leg-item hidden" id="legTank"><i class="sw sw-tank"></i>Tank</span>
             <span class="leg-item"><i class="sw sw-drop"></i>Drop</span>
             <span class="leg-item"><i class="sw sw-pane"></i>Glass</span>
             <span class="leg-item"><i class="sw sw-mantle"></i>Mantle</span>
@@ -348,7 +365,7 @@
           <span class="field-hint" id="hintPlutDir"></span>
         </div>
         <div class="field-row">
-          <label for="setGameDir">MW3 Game Folder (zone/&lt;lang&gt;/)</label>
+          <label id="lblGameDir" for="setGameDir">MW3 Game Folder (zone/&lt;lang&gt;/)</label>
           <div class="field-input-wrap">
             <input type="text" id="setGameDir" class="input-text" placeholder="Steam\steamapps\common\Call of Duty Modern Warfare 3">
             <button class="btn btn-sm btn-secondary" id="btnPickGame">Browse</button>
@@ -416,6 +433,39 @@
         <button class="btn btn-ghost btn-sm" id="btnUpdateSkip">Skip Version</button>
         <button class="btn btn-secondary" id="btnUpdateNotNow">Not Now</button>
         <button class="btn btn-primary" id="btnUpdateApply">Download &amp; Install</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Explicit Cache Clear Confirmation Modal (Active Map vs All Maps) -->
+  <div class="modal-backdrop hidden" id="cacheModal">
+    <div class="modal-card update-modal-card">
+      <div class="modal-head">
+        <h2>Clear Work Cache</h2>
+        <button class="btn btn-icon" id="btnCloseCache">X</button>
+      </div>
+      <div class="modal-body">
+        <div class="update-box" id="cacheActiveBox">
+          <div class="update-url-label">Selected Map Work Folder (Deletes This Map Only):</div>
+          <div class="field-hint" id="cacheActiveInfo">No map selected.</div>
+        </div>
+        <div class="update-warn hidden" id="cacheActiveWarn"></div>
+        <div class="update-warn" id="cacheAllWarn">
+          <strong>Warning:</strong> Clearing all cache wipes ALL maps' local work folders, including local bakes, repack caches, preview meshes, and any unsaved link, foliage, or seed edits not yet saved to usermaps.
+        </div>
+        <div class="update-box">
+          <div class="update-url-label">All Maps Work Folder:</div>
+          <div class="update-url-link" id="cacheWorkRootPath">--</div>
+          <div class="field-hint" id="cacheAllStats">0 map folders (0 MB)</div>
+        </div>
+        <div class="update-warn hidden" id="cacheBakeWarn">
+          A map bake is currently running. Finish or cancel the active bake before clearing cache.
+        </div>
+      </div>
+      <div class="modal-foot update-modal-foot">
+        <button class="btn btn-ghost" id="btnCancelCache">Cancel</button>
+        <button class="btn btn-secondary" id="btnClearMapCache" disabled>Clear This Map Only</button>
+        <button class="btn btn-danger" id="btnClearAllCache">Clear All Maps' Cache</button>
       </div>
     </div>
   </div>

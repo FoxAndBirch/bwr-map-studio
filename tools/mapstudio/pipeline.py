@@ -1381,7 +1381,8 @@ def bake_map(
     spawns_raw, _ = bare_floor.extract_seeds_from_capture(cap)
     spawns_snapped = bare_floor._snap_points(w, spawns_raw, nhost_exe=nhost_exe, workers=workers)
     anc_p = work_dir / f"{mapname}-anchors.json"
-    anc_p.write_text(json.dumps([list(sp) for sp in spawns_raw]) + "\n", encoding="utf-8")
+    anc_pts = spawns_snapped if spawns_snapped else spawns_raw
+    anc_p.write_text(json.dumps([list(sp) for sp in anc_pts]) + "\n", encoding="utf-8")
 
     base_bna_bytes = areafile.build(
         str(nav_p),

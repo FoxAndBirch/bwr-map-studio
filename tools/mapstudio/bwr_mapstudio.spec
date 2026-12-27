@@ -18,11 +18,15 @@ GUI_DIR = SPEC_DIR / "gui"
 REPO_ROOT = SPEC_DIR.parents[1]
 STAGED_BIN = Path(os.environ.get("BWR_MAPSTUDIO_STAGED_BIN", str(SPEC_DIR / "staged_bin"))).resolve()
 
+_HAS_T4 = (SPEC_DIR / "games" / "t4.py").is_file()
+
 binaries = [
     (str(STAGED_BIN / "nhost.exe"), "bin"),
     (str(STAGED_BIN / "s1host.exe"), "bin"),
     (str(STAGED_BIN / "bwmapcap.dll"), "bin"),
 ]
+if _HAS_T4 and (STAGED_BIN / "navmeasure_t4.dll").is_file():
+    binaries.append((str(STAGED_BIN / "navmeasure_t4.dll"), "bin"))
 datas = [
     (str(SPEC_DIR / "bwmapcap_spawn.gsc"), "bin"),
     (str(SPEC_DIR / "version.json"), "mapstudio"),
@@ -72,6 +76,10 @@ hiddenimports = [
     "updater",
     "capture",
     "map_names",
+    "preview_builder",
+    "games",
+    "games.base",
+    "games.iw5",
     "pure_db3_world",
     "pure_tracesvc",
     "bare_floor",
@@ -88,6 +96,7 @@ hiddenimports = [
     "gameobjects",
     "v2_hazards",
     "steep_walk_audit",
+    "drop_lip_guard",
     "bnav",
     "bnm1",
     "btz",
@@ -104,6 +113,19 @@ hiddenimports = [
     "wallends",
     "planner",
 ]
+if _HAS_T4:
+    hiddenimports += [
+        "games.t4",
+        "t4_seed_bake",
+        "t4_batch_bake",
+        "t4_moves",
+        "t4_bvo1",
+        "t4_hazards",
+        "t4_rpc_client",
+        "water_tiers",
+        "bake_tank",
+        "btc1vantages",
+    ]
 try:
     hiddenimports += [
         m for m in collect_submodules("webview")

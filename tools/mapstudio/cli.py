@@ -37,16 +37,27 @@ else:
             sys.path.insert(0, str(_p))
 
 import capture as cap_mod  # noqa: E402
+import games as games_mod  # noqa: E402
 import map_names  # noqa: E402
 
 SHIPPING_EXTS = cap_mod.REQUIRED_SHIPPING_EXTS
 
 
-def _default_work_root() -> Path:
+def _default_work_root(game_id: str = "iw5") -> Path:
     local = os.environ.get("LOCALAPPDATA")
-    if local:
-        return Path(local) / "BWRMapStudio" / "work"
-    return Path.home() / ".bwr_mapstudio" / "work"
+    base = (Path(local) / "BWRMapStudio" / "work") if local else (Path.home() / ".bwr_mapstudio" / "work")
+    gid = games_mod.normalize_game_id(game_id)
+    return base if gid == "iw5" else (base / gid)
+
+
+def _game_work_root(work_root_override: Path | None, game_id: str = "iw5") -> Path:
+    gid = games_mod.normalize_game_id(game_id)
+    if work_root_override is None:
+        return _default_work_root(gid).resolve()
+    base = Path(work_root_override).resolve()
+    if gid == "iw5" or base.name.lower() == gid:
+        return base
+    return (base / gid).resolve()
 
 
 def _resolve_bundled_bins(bin_dir_override: Path | None = None) -> dict[str, Path]:
@@ -86,11 +97,16 @@ def _detect_capture_stem(capture_dir: Path, stem_override: str | None = None) ->
     return stems[0]
 
 
-def _default_map_out_dir(mapname: str, plut_dir: Path, game_dir: Path | None) -> Path:
-    for root in (plut_dir / "storage" / "iw5" / "usermaps", (game_dir / "usermaps") if game_dir else None):
-        if root is not None and (root / mapname).is_dir():
-            return (root / mapname / "botnav").resolve()
-    return (plut_dir / "storage" / "iw5" / "usermaps" / mapname / "botnav").resolve()
+def _default_map_out_dir(
+    mapname: str,
+    plut_dir: Path,
+    game_dir: Path | None,
+    game_id: str = "iw5",
+) -> Path:
+    adapter = games_mod.get_game(game_id)
+    out = adapter.profile.custom_nav_dir(plut_dir, game_dir, mapname)
+    assert out is not None
+    return out
 
 
 def _dir_size_bytes(path: Path) -> int:
@@ -159,20 +175,22 @@ def _configure_engine_exe(plut_dir: Path) -> Path:
 
 
 def cmd_list(args: argparse.Namespace) -> int:
-    plut_dir = cap_mod.discover_plutonium_dir(args.plutonium_dir)
+    adapter = games_mod.get_game(args.game)
+    prof = adapter.profile
+    plut_dir = cap_mod.discover_plutonium_dir(args.plutonium_dir, game_id=prof.game_id)
     game_dir: Path | None = None
     try:
-        game_dir = cap_mod.discover_game_dir(plut_dir, args.game_dir)
+        game_dir = adapter.discover_game_dir(plut_dir, args.game_dir)
     except cap_mod.CaptureError:
         pass
-    maps = cap_mod.list_usermaps(plut_dir, game_dir)
+    maps = adapter.discover_maps(plut_dir, game_dir)
     if args.json:
-        print(json.dumps({"plutonium_dir": str(plut_dir), "maps": maps}, indent=2))
+        print(json.dumps({"game": prof.game_id, "plutonium_dir": str(plut_dir), "maps": maps}, indent=2))
         return 0
     if not maps:
-        print(f"No usermaps/mp_* found under {plut_dir / 'storage/iw5/usermaps'}.")
+        print(f"No {prof.display_name} maps found under {plut_dir / 'storage' / prof.storage_subdir}.")
         return 0
-    labels = [m.get("label") or map_names.format_map_label(m["map"]) for m in maps]
+    labels = [m.get("label") or map_names.format_map_label(m["map"], game=prof.game_id) for m in maps]
     col_w = max(26, max(len(lbl) for lbl in labels) + 2)
     print(f"{'MAP':{col_w}s} {'STATUS':10s} {'FILES':9s} {'OVERRIDES':10s}")
     print("-" * (col_w + 32))
@@ -192,95 +210,47 @@ def cmd_list(args: argparse.Namespace) -> int:
 
 
 def cmd_bake(args: argparse.Namespace) -> int:
+    adapter = games_mod.get_game(args.game)
+    prof = adapter.profile
     mapname = cap_mod.require_safe_map_name(args.mapname)
-    plut_dir = cap_mod.discover_plutonium_dir(args.plutonium_dir)
+    plut_dir = cap_mod.discover_plutonium_dir(args.plutonium_dir, game_id=prof.game_id)
     game_dir: Path | None = None
     if args.from_capture is None or args.game_dir is not None:
-        game_dir = cap_mod.discover_game_dir(plut_dir, args.game_dir)
+        game_dir = adapter.discover_game_dir(plut_dir, args.game_dir)
     else:
         try:
-            game_dir = cap_mod.discover_game_dir(plut_dir, None)
+            game_dir = adapter.discover_game_dir(plut_dir, None)
         except cap_mod.CaptureError:
             game_dir = None
 
-    ff_path = Path(args.ff).resolve() if args.ff else cap_mod.find_map_ff(mapname, plut_dir, game_dir)
-    work_root = Path(args.work_root).resolve() if args.work_root else _default_work_root()
+    work_root = _game_work_root(args.work_root, prof.game_id)
     map_work = work_root / mapname
     map_work.mkdir(parents=True, exist_ok=True)
-    out_dir = Path(args.out).resolve() if args.out else _default_map_out_dir(mapname, plut_dir, game_dir)
-
-    bins = _resolve_bundled_bins(args.bin_dir)
-    nhost_exe = bins.get("nhost.exe")
-    s1host_exe = bins.get("s1host.exe")
-    if not nhost_exe or not s1host_exe:
-        raise cap_mod.CaptureError(
-            "Bundled nhost.exe / s1host.exe not found. Pass --bin-dir <dir> or run frozen bwr-bake.exe."
-        )
-    _configure_engine_exe(plut_dir)
-
+    out_dir = Path(args.out).resolve() if args.out else _default_map_out_dir(mapname, plut_dir, game_dir, prof.game_id)
     progress_stream = sys.stderr if args.json else sys.stdout
-    capture_root: Path | None = None
-    if args.from_capture is not None:
-        _emit_stage(1, 8, "Loading saved map capture...", stream=progress_stream)
-        cap_dir = Path(args.from_capture).resolve()
-        stem = _detect_capture_stem(cap_dir, args.stem)
-    else:
-        bwmapcap_dll = bins.get("bwmapcap.dll")
-        spawn_gsc = bins.get("bwmapcap_spawn.gsc")
-        if not bwmapcap_dll or not spawn_gsc:
-            raise cap_mod.CaptureError("Bundled bwmapcap.dll / bwmapcap_spawn.gsc not found.")
-        assert game_dir is not None
-        if not args.dry_run_capture:
-            _emit_stage(1, 8, "Capturing map geometry...", stream=progress_stream)
-        capture_root = map_work / f"capture_root_{int(time.time())}"
-        spec = cap_mod.run_isolated_capture(
-            mapname=mapname,
-            plutonium_dir=plut_dir,
+    err_log_p = map_work / "last_error.log"
+
+    try:
+        bres = adapter.bake_full(
+            mapname,
+            map_work,
+            out_dir,
+            plut_dir=plut_dir,
             game_dir=game_dir,
-            bwmapcap_dll=bwmapcap_dll,
-            spawn_gsc=spawn_gsc,
-            capture_root=capture_root,
+            ff_path=Path(args.ff).resolve() if args.ff else None,
+            overrides_path=Path(args.overrides).resolve() if args.overrides else None,
+            bin_dir=args.bin_dir,
+            workers=args.workers,
+            progress_stream=progress_stream,
+            from_capture=args.from_capture,
+            stem=args.stem,
             port=args.port,
             timeout_s=args.timeout,
             copy_bin=args.copy_bin,
-            dry_run=args.dry_run_capture,
-            progress_stream=progress_stream,
+            keep_capture=args.keep_capture,
+            dry_run_capture=args.dry_run_capture,
+            rpc_port=args.rpc_port,
         )
-        if args.dry_run_capture:
-            cap_mod.remove_capture_root(capture_root)
-            print(json.dumps(spec, indent=2), flush=True)
-            return 0
-        cap_dir = Path(spec["capture_dir"])
-        stem = str(spec["stem"])
-
-    import pipeline
-
-    ov_path: Path | None = Path(args.overrides).resolve() if args.overrides else None
-    if ov_path is None:
-        for cand in (out_dir / "botnav_overrides.json", map_work / "botnav_overrides.json"):
-            if cand.is_file():
-                ov_path = cand
-                break
-
-    err_log_p = map_work / "last_error.log"
-    try:
-        res = pipeline.bake_map(
-            mapname,
-            cap_dir,
-            stem,
-            ff_path,
-            map_work,
-            nhost_exe=nhost_exe,
-            s1host_exe=s1host_exe,
-            workers=args.workers,
-            overrides_path=ov_path,
-            progress_stream=progress_stream,
-        )
-        # Copy the 6 shipping files into out_dir (default: usermaps/<mapname>/botnav/)
-        out_dir.mkdir(parents=True, exist_ok=True)
-        for ext in SHIPPING_EXTS:
-            shutil.copy2(map_work / f"{mapname}{ext}", out_dir / f"{mapname}{ext}")
-        print(f"Saved 6 shipping files to {out_dir}", file=progress_stream, flush=True)
         if err_log_p.is_file():
             try:
                 err_log_p.unlink()
@@ -292,6 +262,7 @@ def cmd_bake(args: argparse.Namespace) -> int:
         tb_text = traceback.format_exc()
         log_body = (
             f"BWR Map Studio Bake Failure\n"
+            f"Game: {prof.game_id}\n"
             f"Map: {mapname}\n"
             f"Time (UTC): {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}\n"
             f"Error: {exc}\n\n"
@@ -302,18 +273,11 @@ def cmd_bake(args: argparse.Namespace) -> int:
         except OSError:
             pass
         raise
-    finally:
-        # Auto-purge raw capture_root + heavy intermediate scratch unless --keep-capture
-        if not args.keep_capture:
-            if capture_root is not None and capture_root.exists():
-                cap_mod.remove_capture_root(capture_root)
-            scratch = map_work / "work"
-            if scratch.exists():
-                shutil.rmtree(scratch, ignore_errors=True)
 
-    res["shipping_out_dir"] = str(out_dir)
-    res["work_dir"] = str(map_work)
-    res["purged_raw_capture"] = not bool(args.keep_capture)
+    res = bres.to_dict()
+    if args.dry_run_capture and "dry_run_spec" in res:
+        print(json.dumps(res["dry_run_spec"], indent=2), flush=True)
+        return 0
     if args.json:
         print(json.dumps(res, indent=2))
     else:
@@ -321,18 +285,63 @@ def cmd_bake(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_bake_batch(args: argparse.Namespace) -> int:
+    adapter = games_mod.get_game(args.game)
+    prof = adapter.profile
+    mapnames = [cap_mod.require_safe_map_name(m) for m in args.maps]
+    plut_dir = cap_mod.discover_plutonium_dir(args.plutonium_dir, game_id=prof.game_id)
+    game_dir = adapter.discover_game_dir(plut_dir, args.game_dir)
+    work_root = _game_work_root(args.work_root, prof.game_id)
+    work_root.mkdir(parents=True, exist_ok=True)
+    progress_stream = sys.stderr if args.json else sys.stdout
+
+    def _out_for(m: str) -> Path:
+        if args.out_root:
+            return (Path(args.out_root).resolve() / m)
+        return _default_map_out_dir(m, plut_dir, game_dir, prof.game_id)
+
+    res = adapter.bake_batch(
+        mapnames,
+        work_root,
+        plut_dir=plut_dir,
+        game_dir=game_dir,
+        out_dir_fn=_out_for,
+        bin_dir=args.bin_dir,
+        workers=args.workers,
+        progress_stream=progress_stream,
+    )
+    # Clean up stale last_error.log for every map that succeeded in this batch
+    for mp in res.completed:
+        err_p = work_root / mp / "last_error.log"
+        if err_p.is_file():
+            try:
+                err_p.unlink()
+            except OSError:
+                pass
+    payload = res.to_dict()
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"Batch bake ({prof.display_name}): {len(res.completed)}/{len(mapnames)} succeeded, {len(res.failed)} failed")
+        for f in res.failed:
+            print(f"  FAIL {f['map']}: {f['error']}", file=sys.stderr)
+    return 0 if res.ok else 1
+
+
 def cmd_repack(args: argparse.Namespace) -> int:
+    adapter = games_mod.get_game(args.game)
+    prof = adapter.profile
     mapname = cap_mod.require_safe_map_name(args.mapname)
-    plut_dir = cap_mod.discover_plutonium_dir(args.plutonium_dir)
+    plut_dir = cap_mod.discover_plutonium_dir(args.plutonium_dir, game_id=prof.game_id)
     game_dir: Path | None = None
     try:
-        game_dir = cap_mod.discover_game_dir(plut_dir, args.game_dir)
+        game_dir = adapter.discover_game_dir(plut_dir, args.game_dir)
     except cap_mod.CaptureError:
         pass
 
-    work_root = Path(args.work_root).resolve() if args.work_root else _default_work_root()
+    work_root = _game_work_root(args.work_root, prof.game_id)
     map_work = work_root / mapname
-    out_dir = Path(args.out).resolve() if args.out else _default_map_out_dir(mapname, plut_dir, game_dir)
+    out_dir = Path(args.out).resolve() if args.out else _default_map_out_dir(mapname, plut_dir, game_dir, prof.game_id)
     ff_path = Path(args.ff).resolve() if args.ff else None
 
     ov_path: Path | None = Path(args.overrides).resolve() if args.overrides else None
@@ -348,110 +357,64 @@ def cmd_repack(args: argparse.Namespace) -> int:
 
     import overrides
 
-    res = overrides.repack_from_overrides(map_work, ov_path, ff_path=ff_path)
+    res = overrides.repack_from_overrides(
+        map_work,
+        ov_path,
+        ff_path=ff_path,
+        game_id=prof.game_id,
+        plut_dir=plut_dir,
+        game_dir=game_dir,
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
-    for ext in SHIPPING_EXTS:
-        shutil.copy2(map_work / f"{mapname}{ext}", out_dir / f"{mapname}{ext}")
+    for ext in prof.required_exts + prof.optional_exts:
+        src_f = prof.resolve_file_for_ext(map_work, mapname, ext)
+        if src_f is not None and src_f.is_file():
+            shutil.copy2(src_f, out_dir / prof.file_name_for_ext(mapname, ext))
     res["shipping_out_dir"] = str(out_dir)
 
     if args.json:
         print(json.dumps(res, indent=2))
     else:
-        print(f"Repacked {mapname} -> {out_dir} in {res['timings_s']['total_s']:.2f}s "
+        print(f"Repacked {mapname} ({prof.game_id}) -> {out_dir} in {res['timings_s']['total_s']:.2f}s "
               f"(areas={res['area_count']}, portals={res['portal_count']}, "
               f"links={res['links_active']}/{res['links_total']}, obbs={res['obbs_count']})")
         if res["requires_floor_rebake"]:
-            print(f"NOTE: extra_seed_points changed -- Requires Floor Re-Bake (run: bwr-bake bake {mapname})")
+            print(f"NOTE: extra_seed_points changed -- Requires Floor Re-Bake (run: bwr-bake --game {prof.game_id} bake {mapname})")
     return 0
 
 
 def cmd_check(args: argparse.Namespace) -> int:
+    adapter = games_mod.get_game(args.game)
+    prof = adapter.profile
     mapname = cap_mod.require_safe_map_name(args.mapname)
     if args.dir:
         botnav_dir = Path(args.dir).resolve()
     else:
-        plut_dir = cap_mod.discover_plutonium_dir(args.plutonium_dir)
+        plut_dir = cap_mod.discover_plutonium_dir(args.plutonium_dir, game_id=prof.game_id)
         game_dir: Path | None = None
         try:
-            game_dir = cap_mod.discover_game_dir(plut_dir, args.game_dir)
+            game_dir = adapter.discover_game_dir(plut_dir, args.game_dir)
         except cap_mod.CaptureError:
             pass
-        botnav_dir = _default_map_out_dir(mapname, plut_dir, game_dir)
+        botnav_dir = _default_map_out_dir(mapname, plut_dir, game_dir, prof.game_id)
 
-    missing = [ext for ext in SHIPPING_EXTS if not (botnav_dir / f"{mapname}{ext}").is_file()]
-    if missing:
-        raise cap_mod.CaptureError(f"Missing shipping file(s) in {botnav_dir}: {missing}")
-
-    import areafile
-    import bake_btc1
-    import bake_sky
-    import bnm1
-    import btz as btz_mod
-    import extract_bvo1
-
-    bna_p = botnav_dir / f"{mapname}.bna"
-    bnm1_p = botnav_dir / f"{mapname}.bnm1"
-    bvo1_p = botnav_dir / f"{mapname}.bvo1"
-    btz_p = botnav_dir / f"{mapname}.btz"
-    btc1_p = botnav_dir / f"{mapname}.btc1"
-    bsk1_p = botnav_dir / f"{mapname}.bsk1"
-
-    bna_bytes = bna_p.read_bytes()
-    bna_info = areafile.read(bna_bytes)
-    bna_parsed = bake_btc1.load_bna(bna_p)
-    bna_bind = btz_mod.parse_bna_v4_binding(bna_bytes)
-
-    bnm1_info = bnm1.read_bnm1(bnm1_p.read_bytes(), bna_bytes)
-    _bvo_hdr, bvo_obbs = extract_bvo1.unpack_bvo1(bvo1_p.read_bytes(), expected_map=mapname)
-
-    btz_raw = btz_p.read_bytes()
-    btz_info = btz_mod.read_btz(btz_raw, expected_map=mapname, bna_binding=bna_bind)
-    btz_hdr_fnv = struct.unpack_from("<I", btz_raw, 136)[0]
-    btz_pay_fnv = int(btz_info["payload_fnv"])
-
-    btc1_info = bake_btc1.read_btc1_v2(
-        btc1_p,
-        expected_map=mapname,
-        expected_bna_sha=bna_parsed["bake_sha"],
-        expected_zone_count=len(btz_info["zones"]),
-        expected_portal_count=len(bna_parsed["portals"]),
-        expected_btz_header_fnv=btz_hdr_fnv,
-        expected_btz_payload_fnv=btz_pay_fnv,
-    )
-    bsk1_info = bake_sky.read_bsk1(
-        bsk1_p,
-        expected_map=mapname,
-        expected_bna_sha=bna_parsed["bake_sha"],
-    )
-
-    report = {
-        "map": mapname,
-        "display_name": map_names.display_name(mapname),
-        "label": map_names.format_map_label(mapname),
-        "dir": str(botnav_dir),
-        "valid": True,
-        "bna_version": int(bna_info["version"]),
-        "areas": len(bna_parsed["areas"]),
-        "portals": len(bna_parsed["portals"]),
-        "links": len(bna_parsed.get("links", [])),
-        "bnm1_rows": int(bnm1_info.get("row_count", len(bnm1_info.get("rows", [])))),
-        "bvo1_obbs": len(bvo_obbs),
-        "btz_zones": len(btz_info["zones"]),
-        "btc1_low_cover": len(btc1_info["low_cover"]),
-        "btc1_vantages": len(btc1_info.get("vantages", [])),
-        "bsk1_domes": len(bsk1_info.get("domes", [])),
-    }
+    report = adapter.validate_shipping_dir(mapname, botnav_dir)
+    report["map"] = mapname
+    report["label"] = map_names.format_map_label(mapname, game=prof.game_id)
+    report["dir"] = str(botnav_dir)
     if args.json:
         print(json.dumps(report, indent=2))
     else:
-        print(f"CHECK PASS: {map_names.format_map_label(mapname)} ({botnav_dir}) -- "
+        print(f"CHECK PASS ({prof.display_name}): {report['label']} ({botnav_dir}) -- "
               f"{report['areas']} areas, {report['portals']} portals, {report['bvo1_obbs']} OBBs, "
               f"{report['btz_zones']} zones, {report['btc1_vantages']} vantages, {report['bsk1_domes']} sky domes")
     return 0
 
 
 def cmd_clean(args: argparse.Namespace) -> int:
-    work_root = Path(args.work_root).resolve() if args.work_root else _default_work_root()
+    adapter = games_mod.get_game(args.game)
+    prof = adapter.profile
+    work_root = _game_work_root(args.work_root, prof.game_id)
     if not work_root.exists() and not cap_mod.is_reparse_point(work_root):
         print(f"Already clean: {work_root}")
         return 0
@@ -465,15 +428,116 @@ def cmd_clean(args: argparse.Namespace) -> int:
         for child in list(work_root.iterdir()):
             if cap_mod.is_reparse_point(child) or not child.is_dir():
                 continue
+            if prof.game_id == "iw5" and child.name.lower() in games_mod.GAME_ORDER and child.name.lower() != "iw5":
+                continue
             for p in list(child.glob("capture_root_*")):
                 if p.is_dir() or cap_mod.is_reparse_point(p):
                     cap_mod.remove_capture_root(p)
-    cap_mod.safe_rmtree(work_root)
-    res = {"work_root": str(work_root), "freed_mb": round(freed / (1024 * 1024), 2)}
+    if prof.game_id == "iw5" and work_root.is_dir() and any(
+        (work_root / gid).exists() for gid in games_mod.GAME_ORDER if gid != "iw5"
+    ):
+        # Preserve sibling game work subdirs (e.g. work/t4) when cleaning IW5
+        for child in list(work_root.iterdir()):
+            if child.name.lower() in games_mod.GAME_ORDER and child.name.lower() != "iw5":
+                continue
+            if child.is_dir() or cap_mod.is_reparse_point(child):
+                cap_mod.safe_rmtree(child)
+            else:
+                try:
+                    child.unlink()
+                except OSError:
+                    pass
+    else:
+        cap_mod.safe_rmtree(work_root)
+    res = {"game": prof.game_id, "work_root": str(work_root), "freed_mb": round(freed / (1024 * 1024), 2)}
     if args.json:
         print(json.dumps(res, indent=2))
     else:
         print(f"Cleaned {work_root} ({res['freed_mb']:.2f} MB freed)")
+    return 0
+
+
+def run_cli_selftest(game_id: str = "iw5") -> int:
+    """Offline selftest for cli.py (--game iw5|t4): profile, demonware safety, running-game guard, parser."""
+    import tempfile
+
+    adapter = games_mod.get_game(game_id)
+    prof = adapter.profile
+    assert prof.game_id == games_mod.normalize_game_id(game_id)
+
+    # 1. Exact per-extension filename mapping
+    if prof.game_id == "t4":
+        assert prof.file_name_for_ext("mp_castle", ".bna") == "mp_castle-v2.bna"
+        assert prof.file_name_for_ext("mp_castle", ".bnm1") == "mp_castle-v2.bnm1"
+        assert prof.file_name_for_ext("mp_castle", ".bvo1") == "mp_castle.bvo1"
+        assert ".bvt1" in prof.optional_exts and prof.supports_water_tiers and prof.supports_tank_corridors
+    else:
+        assert prof.file_name_for_ext("mp_dome", ".bna") == "mp_dome.bna"
+        assert prof.file_name_for_ext("mp_dome", ".bnm1") == "mp_dome.bnm1"
+        assert not prof.supports_water_tiers and not prof.supports_tank_corridors
+
+    # 2. Known-bad: external running game refused; owned sandbox PID ignored cleanly
+    ext_exe = "t4mp.exe" if prof.game_id == "t4" else "iw5mp.exe"
+    try:
+        adapter.refuse_if_game_running(probe_fn=lambda: [(4242, ext_exe)])
+        raise AssertionError(f"Expected CaptureError when external {ext_exe} is running")
+    except cap_mod.CaptureError:
+        pass
+    # Owned sandbox PID must NOT self-refuse (bake-batch Map #2 safety)
+    adapter.refuse_if_game_running(ignore_pids={4242}, probe_fn=lambda: [(4242, ext_exe)])
+
+    # 3. Map discovery + stock vs custom separation + demonware NEVER touched
+    with tempfile.TemporaryDirectory(prefix=f"bwr_cli_selftest_{prof.game_id}_") as td:
+        root = Path(td)
+        plut = root / "Plutonium"
+        (plut / "bin").mkdir(parents=True)
+        (plut / "games").mkdir(parents=True)
+        (plut / "bin" / "plutonium-bootstrapper-win32.exe").write_bytes(b"MZ")
+        (plut / "games" / ("t4mp.exe" if prof.game_id == "t4" else "iw5mp.exe")).write_bytes(b"MZ")
+        # Verify single-game Plutonium discovery (WaW-only works without iw5mp.exe, and vice versa)
+        assert cap_mod.discover_plutonium_dir(plut, game_id=prof.game_id) == plut.resolve()
+        assert cap_mod.discover_plutonium_dir(plut) == plut.resolve()
+        other_gid = "iw5" if prof.game_id == "t4" else "t4"
+        try:
+            cap_mod.discover_plutonium_dir(plut, game_id=other_gid)
+            raise AssertionError(f"Expected CaptureError when requesting {other_gid} on {prof.game_id}-only dir")
+        except cap_mod.CaptureError:
+            pass
+        # Create storage/demonware sentinel; verify discovery never inspects it
+        dw = plut / "storage" / "demonware"
+        dw.mkdir(parents=True)
+        (dw / "secret_sentinel.bin").write_bytes(b"DO_NOT_TOUCH")
+
+        gdir = root / "Game"
+        (gdir / "zone" / "english").mkdir(parents=True)
+        if prof.game_id == "t4":
+            (gdir / "zone" / "english" / "mp_castle.ff").write_bytes(b"IWffu100")
+            st_dir = plut / "storage" / "t4" / "botnav" / "mp_castle"
+            st_dir.mkdir(parents=True)
+            (st_dir / "mp_castle-v2.bna").write_bytes(b"BNA1")
+            um_custom = plut / "storage" / "t4" / "usermaps" / "mp_custom_waw"
+            um_custom.mkdir(parents=True)
+            (um_custom / "mp_custom_waw.ff").write_bytes(b"IWffu100")
+            found = adapter.discover_maps(plut, gdir)
+            by_m = {r["map"]: r for r in found}
+            assert "mp_castle" in by_m and by_m["mp_castle"]["builtin_baked"] is True
+            assert "mp_custom_waw" in by_m and by_m["mp_custom_waw"]["from_usermaps"] is True
+            assert prof.stock_nav_dir(plut, "mp_castle") != prof.custom_nav_dir(plut, gdir, "mp_castle")
+        else:
+            (gdir / "zone" / "english" / "mp_dome.ff").write_bytes(b"IWff")
+            um = plut / "storage" / "iw5" / "usermaps" / "mp_custom_mw3"
+            um.mkdir(parents=True)
+            (um / "mp_custom_mw3.ff").write_bytes(b"IWff")
+            found = adapter.discover_maps(plut, gdir)
+            by_m = {r["map"]: r for r in found}
+            assert "mp_custom_mw3" in by_m
+
+        # Parser handles --game + bake-batch
+        ap = build_parser()
+        pa = ap.parse_args(["--game", prof.game_id, "bake-batch", "mp_castle", "mp_makin"])
+        assert pa.game == prof.game_id and pa.command == "bake-batch" and pa.maps == ["mp_castle", "mp_makin"]
+
+    print(f"[PASS] cli --game {prof.game_id} --selftest: profile, filename map, demonware isolation, running-game & ignore_pids guard, bake-batch parser OK")
     return 0
 
 
@@ -505,20 +569,27 @@ def cmd_check_update(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="bwr-bake", description="BWR Map Studio Mapper CLI")
+    ap.add_argument(
+        "--game",
+        default="iw5",
+        choices=games_mod.GAME_ORDER,
+        help=f"Target Plutonium game id ({' or '.join(games_mod.GAME_ORDER)}; default iw5)",
+    )
     ap.add_argument("--plutonium-dir", type=Path, default=None, help="Override Plutonium root folder")
-    ap.add_argument("--game-dir", type=Path, default=None, help="Override MW3 game folder (zone/<lang>/)")
+    ap.add_argument("--game-dir", type=Path, default=None, help="Override game folder (zone/<lang>/)")
     ap.add_argument("--work-root", type=Path, default=None, help="Override work/cache directory")
     ap.add_argument("--bin-dir", type=Path, default=None, help="Override bundled host binaries directory")
     ap.add_argument("--json", action="store_true", help="Emit JSON output")
     ap.add_argument("--check-update", action="store_true", help="Check GitHub Releases for a newer signed BWR Map Studio release")
+    ap.add_argument("--selftest", action="store_true", help="Run offline multi-game CLI selftest")
 
     sub = ap.add_subparsers(dest="command", required=False)
 
-    sub.add_parser("list", help="List installed usermaps/mp_* with baked/unbaked status")
+    sub.add_parser("list", help="List installed maps with baked/unbaked status")
 
-    p_bake = sub.add_parser("bake", help="Capture and bake a custom map into usermaps/<map>/botnav/")
-    p_bake.add_argument("mapname", help="Map name (e.g. mp_compact or mp_nuketown-v2)")
-    p_bake.add_argument("--from-capture", type=Path, default=None, help="Bake from an existing capture directory")
+    p_bake = sub.add_parser("bake", help="Capture and bake a map into usermaps/<map>/botnav/")
+    p_bake.add_argument("mapname", help="Map name (e.g. mp_compact or mp_castle)")
+    p_bake.add_argument("--from-capture", type=Path, default=None, help="Bake from an existing capture directory (IW5)")
     p_bake.add_argument("--stem", default=None, help="Capture file stem (auto-detected if omitted)")
     p_bake.add_argument("--ff", type=Path, default=None, help="Explicit path to <mapname>.ff")
     p_bake.add_argument("--out", type=Path, default=None, help="Output folder (default: usermaps/<map>/botnav/)")
@@ -527,8 +598,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_bake.add_argument("--copy-bin", action="store_true", help="Copy bin/ instead of junctioning during capture")
     p_bake.add_argument("--dry-run-capture", action="store_true", help="Run capture preflight & sandbox prep only")
     p_bake.add_argument("--port", type=int, default=28995, help="Local UDP port for isolated capture server")
+    p_bake.add_argument("--rpc-port", type=int, default=None, help="Connect to an existing T4 navmeasure RPC port")
     p_bake.add_argument("--timeout", type=float, default=45.0, help="Capture timeout in seconds")
     p_bake.add_argument("--workers", type=int, default=4, help="Worker count for native trace baking")
+
+    p_bb = sub.add_parser("bake-batch", help="Batch-bake multiple maps (single persistent RPC host on T4)")
+    p_bb.add_argument("maps", nargs="+", help="Map names to bake sequentially")
+    p_bb.add_argument("--out-root", type=Path, default=None, help="Optional root directory for per-map outputs")
+    p_bb.add_argument("--workers", type=int, default=4, help="Worker count for native trace baking")
 
     p_rep = sub.add_parser("repack", help="Fast offline repack using repack_cache.npz + botnav_overrides.json")
     p_rep.add_argument("mapname", help="Map name")
@@ -540,7 +617,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_chk.add_argument("mapname", help="Map name")
     p_chk.add_argument("--dir", type=Path, default=None, help="Explicit botnav folder to validate")
 
-    sub.add_parser("clean", help="Remove temporary BWRMapStudio work caches")
+    sub.add_parser("clean", help="Remove temporary BWRMapStudio work caches for the selected game")
     return ap
 
 
@@ -549,6 +626,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = build_parser()
     args = ap.parse_args(argv)
     try:
+        if args.selftest:
+            return run_cli_selftest(args.game)
         if args.check_update:
             return cmd_check_update(args)
         if not args.command:
@@ -558,6 +637,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_list(args)
         if args.command == "bake":
             return cmd_bake(args)
+        if args.command == "bake-batch":
+            return cmd_bake_batch(args)
         if args.command == "repack":
             return cmd_repack(args)
         if args.command == "check":

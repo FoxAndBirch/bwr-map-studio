@@ -46,7 +46,9 @@ else:
 
 import capture as cap_mod  # noqa: E402
 import cli as cli_mod  # noqa: E402
+import games as games_mod  # noqa: E402
 import map_names  # noqa: E402
+import preview_builder  # noqa: E402
 
 CREATE_NO_WINDOW = 0x08000000
 _SUBPROCESS_KW = {"creationflags": CREATE_NO_WINDOW} if sys.platform == "win32" else {}
@@ -92,26 +94,7 @@ def _classify_link_name(
     bnm_meta_flags: int = 0,
     move_kind: str = "",
 ) -> str:
-    if kind == 1:
-        return "Drop"
-    if kind == 2:
-        return "Glass"
-    if kind == 3:
-        return "Mantle"
-    if kind == 4:
-        return "LadderUp" if float(end[2]) > float(start[2]) else "LadderDown"
-    if kind == 5:
-        return "LadderCatch"
-    if bnm_meta_flags & 0x02:  # bnm1.FLAG_LADDER_CATCH
-        return "LadderCatch"
-    if bnm_meta_flags & 0x01:  # bnm1.FLAG_TARGET_CONVERGENT
-        return "NarrowJump"
-    mk = (move_kind or "").lower()
-    if "narrow" in mk:
-        return "NarrowJump"
-    if "catch" in mk:
-        return "LadderCatch"
-    return "WideJump"
+    return preview_builder.classify_link_name(kind, start, end, bnm_meta_flags, move_kind)
 
 
 def _build_live_preview_from_dir(
@@ -120,384 +103,20 @@ def _build_live_preview_from_dir(
     *,
     source: str,
     read_only: bool,
+    profile: games_mod.GameProfile | None = None,
     base_preview_2d: dict[str, Any] | None = None,
     disabled_links: set[int] | None = None,
 ) -> tuple[dict[str, Any], dict[str, bool]]:
-    """Parse live .bna/.bnm1/.btz/.btc1/.bsk1/.bvo1 into the unified v2.3 3D/2D preview payload."""
-    import bake_btc1
-    import bake_sky
-    import bnm1
-    import btz as btz_mod
-    import extract_bvo1
-
-    bna_p = nav_dir / f"{mapname}.bna"
-    bnm1_p = nav_dir / f"{mapname}.bnm1"
-    btz_p = nav_dir / f"{mapname}.btz"
-    btc1_p = nav_dir / f"{mapname}.btc1"
-    bsk1_p = nav_dir / f"{mapname}.bsk1"
-    bvo1_p = nav_dir / f"{mapname}.bvo1"
-
-    bna_bytes = bna_p.read_bytes()
-    bna_parsed = bake_btc1.load_bna(bna_p)
-    areas_raw = bna_parsed["areas"]
-    n_areas = len(areas_raw)
-
-    # Optional sidecars (fail-soft individually so partial dirs still render cleanly)
-    bnm_flags_by_link: dict[int, int] = {}
-    if bnm1_p.is_file():
-        try:
-            bnm_info = bnm1.read_bnm1(bnm1_p.read_bytes(), bna_bytes)
-            for row in bnm_info.get("rows") or ():
-                bnm_flags_by_link[int(row["link_idx"])] = int(row.get("meta_flags", 0))
-        except Exception:
-            pass
-
-    btz_info: dict[str, Any] | None = None
-    if btz_p.is_file():
-        try:
-            btz_info = btz_mod.read_btz(btz_p.read_bytes())
-        except Exception:
-            btz_info = None
-
-    btc1_info: dict[str, Any] | None = None
-    if btc1_p.is_file():
-        try:
-            btc1_info = bake_btc1.read_btc1_v2(btc1_p)
-        except Exception:
-            btc1_info = None
-
-    bsk1_info: dict[str, Any] | None = None
-    if bsk1_p.is_file():
-        try:
-            bsk1_info = bake_sky.read_bsk1(bsk1_p)
-        except Exception:
-            bsk1_info = None
-
-    bvo_obbs: list[dict[str, Any]] = []
-    if bvo1_p.is_file():
-        try:
-            _hdr, bvo_obbs = extract_bvo1.unpack_bvo1(bvo1_p.read_bytes())
-        except Exception:
-            bvo_obbs = []
-
-    area_to_zone: list[int] = list(btz_info.get("area_to_zone") or ()) if btz_info else []
-    sky_area_domes: list[int] = list(bsk1_info.get("area_domes") or ()) if bsk1_info else []
-    sky_domes: list[dict[str, Any]] = list(bsk1_info.get("domes") or ()) if bsk1_info else []
-
-    areas_out: list[dict[str, Any]] = []
-    xmin = float("inf")
-    xmax = float("-inf")
-    ymin = float("inf")
-    ymax = float("-inf")
-    zmin = float("inf")
-    zmax = float("-inf")
-
-    cx_arr = np.zeros(n_areas, dtype=np.float32)
-    cy_arr = np.zeros(n_areas, dtype=np.float32)
-    cz_arr = np.zeros(n_areas, dtype=np.float32)
-    x0_arr = np.zeros(n_areas, dtype=np.float32)
-    x1_arr = np.zeros(n_areas, dtype=np.float32)
-    y0_arr = np.zeros(n_areas, dtype=np.float32)
-    y1_arr = np.zeros(n_areas, dtype=np.float32)
-
-    for i, a in enumerate(areas_raw):
-        pts = a["pts"]
-        px0 = float(pts[:, 0].min())
-        px1 = float(pts[:, 0].max())
-        py0 = float(pts[:, 1].min())
-        py1 = float(pts[:, 1].max())
-        cx = float(pts[:, 0].mean())
-        cy = float(pts[:, 1].mean())
-        cz = float(a["z"])
-        ax, ay, b_off, _err = a["plane"]
-        use_plane = abs(ax) <= 1.5 and abs(ay) <= 1.5
-
-        poly_2d: list[list[float]] = []
-        poly_3d: list[list[float]] = []
-        az_min = cz
-        az_max = cz
-        first_v = True
-        for p in pts:
-            vx = float(p[0])
-            vy = float(p[1])
-            vz = (ax * vx + ay * vy + b_off) if use_plane else cz
-            if not math.isfinite(vz) or abs(vz - cz) > 256.0:
-                vz = cz
-            rx = round(vx, 1)
-            ry = round(vy, 1)
-            rz = round(vz, 1)
-            poly_2d.append([rx, ry])
-            poly_3d.append([rx, ry, rz])
-            if first_v:
-                az_min = vz
-                az_max = vz
-                first_v = False
-            else:
-                if vz < az_min:
-                    az_min = vz
-                if vz > az_max:
-                    az_max = vz
-
-        if px0 < xmin:
-            xmin = px0
-        if px1 > xmax:
-            xmax = px1
-        if py0 < ymin:
-            ymin = py0
-        if py1 > ymax:
-            ymax = py1
-        if az_min < zmin:
-            zmin = az_min
-        if az_max > zmax:
-            zmax = az_max
-
-        cx_arr[i] = cx
-        cy_arr[i] = cy
-        cz_arr[i] = cz
-        x0_arr[i] = px0
-        x1_arr[i] = px1
-        y0_arr[i] = py0
-        y1_arr[i] = py1
-
-        zid = -1
-        if i < len(area_to_zone):
-            zv = int(area_to_zone[i])
-            if zv != btz_mod.NO_ZONE and zv >= 0:
-                zid = zv
-
-        sky_vis = -1.0
-        has_roof = False
-        if i < len(sky_area_domes):
-            di = int(sky_area_domes[i])
-            if 0 <= di < len(sky_domes):
-                dm = sky_domes[di]
-                sky_vis = round(float(dm.get("clear_sight_pct", 0)) / 255.0, 3)
-                has_roof = bool(int(dm.get("flags", 0)) & 1)
-
-        areas_out.append({
-            "id": i,
-            "z": round(cz, 1),
-            "z_min": round(az_min, 1),
-            "z_max": round(az_max, 1),
-            "c": [round(cx, 1), round(cy, 1)],
-            "center": [round(cx, 1), round(cy, 1), round(cz, 1)],
-            "poly": poly_2d,
-            "poly_3d": poly_3d,
-            "stance": int(a.get("stance", 0)),
-            "flags": int(a.get("flags", 0)),
-            "zone_id": zid,
-            "sky_vis": sky_vis,
-            "roof": has_roof,
-        })
-
-    if not areas_out:
-        xmin = xmax = ymin = ymax = zmin = zmax = 0.0
-
-    bounds = {
-        "xmin": round(xmin, 1),
-        "xmax": round(xmax, 1),
-        "ymin": round(ymin, 1),
-        "ymax": round(ymax, 1),
-        "zmin": round(zmin, 1),
-        "zmax": round(zmax, 1),
-    }
-    n_slices = max(1, min(16, int(math.ceil((zmax - zmin) / 96.0)) + 1))
-    z_slices = (
-        [round(zmin + (zmax - zmin) * (k / max(1, n_slices - 1)), 1) for k in range(n_slices)]
-        if n_slices > 1
-        else [round(zmin, 1)]
+    """Delegate to shared preview_builder.build_live_preview_from_dir()."""
+    return preview_builder.build_live_preview_from_dir(
+        mapname,
+        nav_dir,
+        source=source,
+        read_only=read_only,
+        profile=profile,
+        base_preview_2d=base_preview_2d,
+        disabled_links=disabled_links,
     )
-
-    # Portals (deduplicated undirected edges for 3D wireframe / seam inspection, with directed one_way flag)
-    bna_portals = bna_parsed.get("portals") or ()
-    directed_pairs: set[tuple[int, int]] = {
-        (int(pr["from_area"]), int(pr["to_area"])) for pr in bna_portals
-    }
-    portals_out: list[dict[str, Any]] = []
-    seen_pairs: set[tuple[int, int]] = set()
-    for pr in bna_portals:
-        ai = int(pr["from_area"])
-        bi = int(pr["to_area"])
-        pair = (ai, bi) if ai <= bi else (bi, ai)
-        if pair in seen_pairs:
-            continue
-        seen_pairs.add(pair)
-        p0 = pr["p"]
-        p1 = pr["q"]
-        portals_out.append({
-            "id": len(portals_out),
-            "a": ai,
-            "b": bi,
-            "p0": [round(float(p0[0]), 1), round(float(p0[1]), 1), round(float(p0[2]), 1)],
-            "p1": [round(float(p1[0]), 1), round(float(p1[1]), 1), round(float(p1[2]), 1)],
-            "one_way": (bi, ai) not in directed_pairs,
-        })
-
-    def _nearest_area(px: float, py: float, pz: float) -> int:
-        if n_areas == 0:
-            return -1
-        dx = np.maximum(0.0, np.maximum(x0_arr - px, px - x1_arr))
-        dy = np.maximum(0.0, np.maximum(y0_arr - py, py - y1_arr))
-        score = np.hypot(dx, dy) + np.abs(cz_arr - pz) * 0.5 + np.hypot(cx_arr - px, cy_arr - py) * 0.001
-        return int(np.argmin(score))
-
-    # Links: preserve full base_preview_2d link list (including disabled links with stable IDs!)
-    # when editing custom maps with overrides; otherwise read directly from live .bna + .bnm1.
-    dis_set = disabled_links or set()
-    links_out: list[dict[str, Any]] = []
-    if (not read_only) and base_preview_2d and isinstance(base_preview_2d.get("links"), list):
-        active_cursor = 0
-        bna_links = bna_parsed.get("links") or ()
-        for raw_lk in base_preview_2d["links"]:
-            lid = int(raw_lk["id"])
-            is_dis = (lid in dis_set) or bool(raw_lk.get("disabled"))
-            kind = int(raw_lk.get("kind", 0))
-            src = [round(float(v), 1) for v in (raw_lk.get("src") or raw_lk.get("start") or (0.0, 0.0, 0.0))]
-            dst = [round(float(v), 1) for v in (raw_lk.get("dst") or raw_lk.get("end") or (0.0, 0.0, 0.0))]
-            meta_fl = 0
-            fa = -1
-            ta = -1
-            if not is_dis and active_cursor < len(bna_links):
-                blk = bna_links[active_cursor]
-                meta_fl = bnm_flags_by_link.get(active_cursor, 0)
-                f_list = blk.get("from_areas") or ()
-                t_list = blk.get("to_areas") or ()
-                fa = int(f_list[0]) if f_list else _nearest_area(*src)
-                ta = int(t_list[0]) if t_list else _nearest_area(*dst)
-                active_cursor += 1
-            else:
-                fa = _nearest_area(*src)
-                ta = _nearest_area(*dst)
-            kname = _classify_link_name(kind, src, dst, meta_fl, str(raw_lk.get("move_kind", "")))
-            links_out.append({
-                "id": lid,
-                "kind": kind,
-                "kind_name": kname,
-                "move_kind": str(raw_lk.get("move_kind") or kname.lower()),
-                "src": src,
-                "dst": dst,
-                "start": src,
-                "end": dst,
-                "from_area": fa,
-                "to_area": ta,
-                "disabled": is_dis,
-            })
-    else:
-        for idx, lk in enumerate(bna_parsed.get("links") or ()):
-            kind = int(lk.get("kind", 0))
-            src = [round(float(v), 1) for v in lk["take_mid"]]
-            dst = [round(float(v), 1) for v in lk["land_mid"]]
-            meta_fl = bnm_flags_by_link.get(idx, 0)
-            kname = _classify_link_name(kind, src, dst, meta_fl)
-            f_list = lk.get("from_areas") or ()
-            t_list = lk.get("to_areas") or ()
-            fa = int(f_list[0]) if f_list else _nearest_area(*src)
-            ta = int(t_list[0]) if t_list else _nearest_area(*dst)
-            links_out.append({
-                "id": idx,
-                "kind": kind,
-                "kind_name": kname,
-                "move_kind": kname.lower(),
-                "src": src,
-                "dst": dst,
-                "start": src,
-                "end": dst,
-                "from_area": fa,
-                "to_area": ta,
-                "disabled": (not read_only) and (idx in dis_set),
-            })
-
-    # Zones from .btz
-    zones_out: list[dict[str, Any]] = []
-    if btz_info:
-        for zi, z in enumerate(btz_info.get("zones") or ()):
-            zones_out.append({
-                "id": zi,
-                "center": [round(float(v), 1) for v in z["center"]],
-                "bounds_min": [round(float(v), 1) for v in z.get("bounds_min", z["center"])],
-                "bounds_max": [round(float(v), 1) for v in z.get("bounds_max", z["center"])],
-                "flags": int(z.get("flags", 0)),
-                "area_count": int(z.get("area_count", 0)),
-                "sky_exposure": round(float(z.get("sky_exposure", 0.0)), 3),
-                "chokiness": round(float(z.get("chokiness", 0.0)), 3),
-            })
-
-    # Vantages from .btc1 v2
-    vantages_out: list[dict[str, Any]] = []
-    if btc1_info:
-        for vi, vt in enumerate(btc1_info.get("vantages") or ()):
-            sp = vt["stand_pos"]
-            ap = vt["window_aim_pos"]
-            dx = float(ap[0]) - float(sp[0])
-            dy = float(ap[1]) - float(sp[1])
-            dz = float(ap[2]) - float(sp[2])
-            dn = math.sqrt(dx * dx + dy * dy + dz * dz) or 1.0
-            vantages_out.append({
-                "id": vi,
-                "pos": [round(float(sp[0]), 1), round(float(sp[1]), 1), round(float(sp[2]), 1)],
-                "aim": [round(float(ap[0]), 1), round(float(ap[1]), 1), round(float(ap[2]), 1)],
-                "dir": [round(dx / dn, 3), round(dy / dn, 3), round(dz / dn, 3)],
-                "score": int(vt.get("pie_score_u8", 0)),
-                "area_id": _nearest_area(float(sp[0]), float(sp[1]), float(sp[2])),
-                "zone_id": int(vt.get("zone_id", -1)),
-                "flags": int(vt.get("flags", 0)),
-                "drop_height": round(float(vt.get("drop_height_u", 0.0)), 1),
-                "target_count": len(vt.get("targets") or ()),
-            })
-
-    # Foliage OBBs from .bvo1
-    foliage_out: list[dict[str, Any]] = []
-    for oi, obb in enumerate(bvo_obbs):
-        kf = int(obb.get("kind_flags", 0))
-        kind = kf & 0xFF
-        is_smodel = bool(kf & 0x100)
-        axis = obb.get("axis") or ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
-        a0 = axis[0]
-        yaw = round(math.atan2(float(a0[1]), float(a0[0])), 4)
-        foliage_out.append({
-            "id": oi,
-            "center": [round(float(v), 1) for v in obb["center"]],
-            "half": [round(float(v), 1) for v in obb["half"]],
-            "axis": [[round(float(x), 4) for x in row] for row in axis],
-            "yaw": yaw,
-            "kind": kind,
-            "kind_name": _FOLIAGE_KIND_NAMES.get(kind, f"kind_{kind}"),
-            "is_smodel": is_smodel,
-        })
-
-    spawns_out = list(base_preview_2d.get("spawns") or ()) if base_preview_2d else []
-
-    preview = {
-        "schema": "bwr-preview-3d-v2",
-        "map": mapname,
-        "source": source,
-        "read_only": read_only,
-        "bounds": bounds,
-        "z_slices": z_slices,
-        "areas": areas_out,
-        "portals": portals_out,
-        "links": links_out,
-        "zones": zones_out,
-        "vantages": vantages_out,
-        "foliage": foliage_out,
-        "spawns": spawns_out,
-        "overlay_counts": {
-            "areas": len(areas_out),
-            "portals": len(portals_out),
-            "links": len(links_out),
-            "zones": len(zones_out),
-            "vantages": len(vantages_out),
-            "foliage": len(foliage_out),
-            "sky_domes": len(sky_domes),
-        },
-    }
-    flags = {
-        "has_zones": bool(zones_out),
-        "has_vantages": bool(vantages_out),
-        "has_foliage": bool(foliage_out),
-        "has_sky": bool(sky_domes),
-    }
-    return preview, flags
 
 
 def _default_app_root() -> Path:
@@ -593,6 +212,53 @@ def _safe_rmtree(root: Path) -> None:
     shutil.rmtree(root, ignore_errors=True)
 
 
+def _same_file_content(a: Path | None, b: Path | None) -> bool:
+    """Return True if two files exist and have identical byte contents."""
+    if a is None or b is None:
+        return False
+    try:
+        sa = a.stat()
+        sb = b.stat()
+        if sa.st_size != sb.st_size:
+            return False
+        return a.read_bytes() == b.read_bytes()
+    except OSError:
+        return False
+
+
+def _list_work_map_dirs(work_root: Path, *, exclude_game_dirs: bool = False) -> list[Path]:
+    """Shallow-list local per-map work subdirectories directly under work_root."""
+    if not work_root.is_dir() or _is_junction_or_link(work_root):
+        return []
+    out: list[Path] = []
+    for child in work_root.iterdir():
+        if not child.is_dir() or _is_junction_or_link(child):
+            continue
+        if child.name.startswith("capture_root_"):
+            continue
+        if exclude_game_dirs and child.name.lower() in games_mod.GAME_ORDER:
+            continue
+        out.append(child)
+    return out
+
+
+def _cleanup_map_capture_roots(map_dir: Path) -> None:
+    """Shallow-scan a single map work dir for capture_root_* without rglob()."""
+    if not map_dir.is_dir() or _is_junction_or_link(map_dir):
+        return
+    cands: list[Path] = []
+    for p in map_dir.glob("capture_root_*"):
+        if p.is_dir() and not _is_junction_or_link(p):
+            cands.append(p)
+    for cr in cands:
+        try:
+            cap_mod.remove_capture_root(cr)
+        except Exception:
+            pass
+        if cr.exists():
+            _safe_rmtree(cr)
+
+
 def _cleanup_capture_roots(work_root: Path) -> None:
     """Shallow-scan work_root and work_root/<map> for capture_root_* without rglob()."""
     if not work_root.is_dir() or _is_junction_or_link(work_root):
@@ -667,81 +333,25 @@ def _read_bvo1_obb_count(bvo1_path: Path) -> int | None:
         return None
 
 
-def _validate_shipping_dir(mapname: str, folder: Path) -> dict[str, Any]:
-    """Validate all 6 shipping files' magic headers, versions, and hash bindings."""
-    cap_mod.require_safe_map_name(mapname)
-    missing = [ext for ext in SHIPPING_EXTS if not (folder / f"{mapname}{ext}").is_file()]
-    if missing:
-        raise FileNotFoundError(f"Missing shipping file(s) in {folder}: {', '.join(missing)}")
-
-    import areafile
-    import bake_btc1
-    import bake_sky
-    import bnm1
-    import btz as btz_mod
-    import extract_bvo1
-
-    bna_p = folder / f"{mapname}.bna"
-    bnm1_p = folder / f"{mapname}.bnm1"
-    bvo1_p = folder / f"{mapname}.bvo1"
-    btz_p = folder / f"{mapname}.btz"
-    btc1_p = folder / f"{mapname}.btc1"
-    bsk1_p = folder / f"{mapname}.bsk1"
-
-    bna_bytes = bna_p.read_bytes()
-    bna_info = areafile.read(bna_bytes)
-    bna_parsed = bake_btc1.load_bna(bna_p)
-    bna_bind = btz_mod.parse_bna_v4_binding(bna_bytes)
-
-    bnm1_info = bnm1.read_bnm1(bnm1_p.read_bytes(), bna_bytes)
-    _bvo_hdr, bvo_obbs = extract_bvo1.unpack_bvo1(bvo1_p.read_bytes(), expected_map=mapname)
-
-    btz_raw = btz_p.read_bytes()
-    btz_info = btz_mod.read_btz(btz_raw, expected_map=mapname, bna_binding=bna_bind)
-    btz_hdr_fnv = struct.unpack_from("<I", btz_raw, 136)[0]
-    btz_pay_fnv = int(btz_info["payload_fnv"])
-
-    btc1_info = bake_btc1.read_btc1_v2(
-        btc1_p,
-        expected_map=mapname,
-        expected_bna_sha=bna_parsed["bake_sha"],
-        expected_zone_count=len(btz_info["zones"]),
-        expected_portal_count=len(bna_parsed["portals"]),
-        expected_btz_header_fnv=btz_hdr_fnv,
-        expected_btz_payload_fnv=btz_pay_fnv,
-    )
-    bsk1_info = bake_sky.read_bsk1(
-        bsk1_p,
-        expected_map=mapname,
-        expected_bna_sha=bna_parsed["bake_sha"],
-    )
-    return {
-        "valid": True,
-        "bna_version": int(bna_info["version"]),
-        "areas": len(bna_parsed["areas"]),
-        "portals": len(bna_parsed["portals"]),
-        "links": len(bna_parsed.get("links", [])),
-        "bnm1_rows": int(bnm1_info.get("row_count", len(bnm1_info.get("rows", [])))),
-        "bvo1_obbs": len(bvo_obbs),
-        "btz_zones": len(btz_info["zones"]),
-        "btc1_vantages": len(btc1_info.get("vantages", [])),
-        "bsk1_domes": len(bsk1_info.get("domes", [])),
-    }
+def _validate_shipping_dir(mapname: str, folder: Path, game_id: str = "iw5") -> dict[str, Any]:
+    """Validate all 6 shipping files' magic headers, versions, and hash bindings via game adapter."""
+    return games_mod.get_game(game_id).validate_shipping_dir(mapname, folder)
 
 
-def _build_install_txt(mapname: str) -> str:
+def _build_install_txt(mapname: str, game_id: str = "iw5") -> str:
+    prof = games_mod.get_game(game_id).profile
+    sub = prof.storage_subdir
     return (
-        f"Bot Warfare Reborn - Baked Map Package ({mapname})\n"
+        f"Bot Warfare Reborn - Baked Map Package ({mapname}, {prof.display_name})\n"
         "==================================================\n\n"
         "How to install:\n"
-        "1. Extract the 'usermaps' folder from this ZIP into your Plutonium IW5\n"
+        f"1. Extract the 'usermaps' folder from this ZIP into your Plutonium {sub.upper()}\n"
         "   storage folder:\n"
-        "     %LOCALAPPDATA%\\Plutonium\\storage\\iw5\\\n"
-        f"   so the 6 files land inside:\n"
-        f"     %LOCALAPPDATA%\\Plutonium\\storage\\iw5\\usermaps\\{mapname}\\botnav\\\n\n"
-        "2. Launch Plutonium MW3 in LAN mode (or upload to your dedicated server).\n"
-        "3. Open PRIVATE MATCH -> BOT WARFARE -> Custom Map, pick this map, and\n"
-        "   press START GAME. Bot Warfare Reborn v1.0+ loads the navmesh automatically.\n\n"
+        f"     %LOCALAPPDATA%\\Plutonium\\storage\\{sub}\\\n"
+        f"   so the baked files land inside:\n"
+        f"     %LOCALAPPDATA%\\Plutonium\\storage\\{sub}\\usermaps\\{mapname}\\botnav\\\n\n"
+        f"2. Launch Plutonium {prof.display_name} in LAN mode (or upload to your dedicated server).\n"
+        "3. Start a match on this map; Bot Warfare Reborn loads the navmesh automatically.\n\n"
         "Generated with BWR Map Studio.\n"
     )
 
@@ -757,6 +367,7 @@ class StudioAPI:
         work_root: Path | None = None,
         settings_path: Path | None = None,
         initial_map: str | None = None,
+        game: str | None = None,
         on_shutdown_release: Any = None,
         updater_manager: Any = None,
     ) -> None:
@@ -771,6 +382,9 @@ class StudioAPI:
         self._initial_map = initial_map
 
         self._settings = self._load_settings_file()
+        self._active_game = games_mod.normalize_game_id(
+            game if game is not None else self._settings.get("active_game", "iw5")
+        )
 
         if updater_manager is not None:
             self._updater = updater_manager
@@ -782,7 +396,8 @@ class StudioAPI:
         self._bake_lock = threading.RLock()
         self._shutting_down = False
         self._bake_proc: subprocess.Popen[str] | None = None
-        self._preview_cache: dict[str, tuple[tuple[Any, ...], dict[str, Any], dict[str, bool]]] = {}
+        self._preview_cache: dict[tuple[str, str], tuple[tuple[Any, ...], dict[str, Any], dict[str, bool]]] = {}
+        self._source_overrides: dict[tuple[str, str], str] = {}
         self._bake_state: dict[str, Any] = {
             "running": False,
             "map": None,
@@ -946,10 +561,22 @@ class StudioAPI:
                 pass
 
     # ------------------------------------------------------------------
-    # Settings & Path Resolution
+    # Settings, Game Selection & Path Resolution
     # ------------------------------------------------------------------
-    def _load_settings_file(self) -> dict[str, str]:
-        data: dict[str, str] = {"plutonium_dir": "", "game_dir": "", "work_root": ""}
+    def _adapter(self, game_id: str | None = None) -> games_mod.GameBakerAdapter:
+        return games_mod.get_game(self._active_game if game_id is None else game_id)
+
+    def _profile(self, game_id: str | None = None) -> games_mod.GameProfile:
+        return self._adapter(game_id).profile
+
+    def _load_settings_file(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "plutonium_dir": "",
+            "game_dir": "",
+            "game_dirs": {"iw5": "", "t4": ""},
+            "active_game": "iw5",
+            "work_root": "",
+        }
         if self._settings_path.is_file():
             try:
                 raw = json.loads(self._settings_path.read_text(encoding="utf-8"))
@@ -958,16 +585,34 @@ class StudioAPI:
                         v = raw.get(k)
                         if isinstance(v, str):
                             data[k] = v.strip()
+                    ag = raw.get("active_game")
+                    if isinstance(ag, str) and ag.strip():
+                        try:
+                            data["active_game"] = games_mod.normalize_game_id(ag)
+                        except ValueError:
+                            pass
+                    gds = raw.get("game_dirs")
+                    if isinstance(gds, dict):
+                        for gid in games_mod.GAME_ORDER:
+                            gv = gds.get(gid)
+                            if isinstance(gv, str):
+                                data["game_dirs"][gid] = gv.strip()
+                    if data["game_dir"] and not data["game_dirs"].get("iw5"):
+                        data["game_dirs"]["iw5"] = data["game_dir"]
             except Exception:
                 pass
         return data
 
-    def _effective_work_root(self) -> Path:
+    def _base_work_root(self) -> Path:
         if self._cli_work_root is not None:
             return self._cli_work_root
         if self._settings.get("work_root"):
             return Path(self._settings["work_root"]).resolve()
-        return cli_mod._default_work_root().resolve()
+        return cli_mod._default_work_root("iw5").resolve()
+
+    def _effective_work_root(self, game_id: str | None = None) -> Path:
+        gid = self._active_game if game_id is None else games_mod.normalize_game_id(game_id)
+        return cli_mod._game_work_root(self._base_work_root(), gid)
 
     def _resolve_plutonium_dir(self) -> tuple[Path | None, str | None]:
         override = self._cli_plutonium_dir or (
@@ -978,19 +623,33 @@ class StudioAPI:
         except cap_mod.CaptureError as exc:
             return None, str(exc)
 
-    def _resolve_game_dir(self, plut_dir: Path | None) -> tuple[Path | None, str | None]:
-        override = self._cli_game_dir or (
-            Path(self._settings["game_dir"]) if self._settings.get("game_dir") else None
-        )
-        if plut_dir is None:
+    def _game_dir_setting(self, game_id: str | None = None) -> str:
+        gid = self._active_game if game_id is None else games_mod.normalize_game_id(game_id)
+        gds = self._settings.get("game_dirs") or {}
+        val = str(gds.get(gid) or "").strip()
+        if not val and gid == "iw5":
+            val = str(self._settings.get("game_dir") or "").strip()
+        return val
+
+    def _resolve_game_dir(
+        self,
+        plut_dir: Path | None,
+        game_id: str | None = None,
+    ) -> tuple[Path | None, str | None]:
+        gid = self._active_game if game_id is None else games_mod.normalize_game_id(game_id)
+        adapter = self._adapter(gid)
+        s_val = self._game_dir_setting(gid)
+        cli_ov = self._cli_game_dir if gid == self._active_game else None
+        override = cli_ov or (Path(s_val) if s_val else None)
+        if plut_dir is None and gid == "iw5":
             if override is not None:
                 try:
-                    return cap_mod.discover_game_dir(Path("."), override), None
+                    return adapter.discover_game_dir(None, override), None
                 except cap_mod.CaptureError as exc:
                     return None, str(exc)
             return None, "Plutonium folder not configured yet."
         try:
-            return cap_mod.discover_game_dir(plut_dir, override), None
+            return adapter.discover_game_dir(plut_dir, override), None
         except cap_mod.CaptureError as exc:
             return None, str(exc)
 
@@ -1004,27 +663,83 @@ class StudioAPI:
         except OSError:
             return 0.0
 
+    def list_games(self) -> dict[str, Any]:
+        """Return all registered games and their local installation detection status."""
+        plut_dir, _ = self._resolve_plutonium_dir()
+        overrides: dict[str, Path | None] = {}
+        for gid in games_mod.GAME_ORDER:
+            sv = self._game_dir_setting(gid)
+            if gid == self._active_game and self._cli_game_dir is not None:
+                overrides[gid] = self._cli_game_dir
+            elif sv:
+                overrides[gid] = Path(sv)
+            else:
+                overrides[gid] = None
+        return {
+            "ok": True,
+            "active_game": self._active_game,
+            "games": games_mod.discover_installed_games(plut_dir, overrides),
+        }
+
+    def set_game(self, game_id: str) -> dict[str, Any]:
+        """Switch active game ('iw5' or 't4'), persist in settings.json, and return fresh state."""
+        with self._bake_lock:
+            if self._bake_state["running"]:
+                return {"ok": False, "error": "Cannot switch games while a bake is running."}
+        try:
+            gid = games_mod.normalize_game_id(game_id)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        self._active_game = gid
+        self._cli_game_dir = None
+        self._settings["active_game"] = gid
+        try:
+            _atomic_write_text(self._settings_path, json.dumps(self._settings, indent=2))
+        except OSError:
+            pass
+        lm = self.list_maps()
+        return {
+            "ok": True,
+            "active_game": gid,
+            "profile": self._profile().to_dict(),
+            "settings": self.get_settings(),
+            "maps": lm.get("maps") or [],
+        }
+
     def get_settings(self) -> dict[str, Any]:
         plut_dir, plut_err = self._resolve_plutonium_dir()
+        prof = self._profile()
+        adapter = self._adapter()
         game_dir, game_err = self._resolve_game_dir(plut_dir)
         work_root = self._effective_work_root()
         running_game = []
         try:
-            running_game = [name for _pid, name in cap_mod.find_running_game_processes()]
+            running_game = [name for _pid, name in adapter.find_running_game_processes()]
         except Exception:
             pass
+        map_dirs = _list_work_map_dirs(work_root, exclude_game_dirs=(prof.game_id == "iw5"))
+        if prof.game_id == "iw5" and work_root.is_dir():
+            cache_bytes = sum(_safe_dir_size_bytes(d) for d in map_dirs)
+        else:
+            cache_bytes = _safe_dir_size_bytes(work_root)
         return {
             "ok": True,
             "app_version": self._updater.status().get("installed_version", "1.0.0"),
+            "active_game": prof.game_id,
+            "game_profile": prof.to_dict(),
+            "games": self.list_games().get("games", []),
             "plutonium_dir": str(plut_dir) if plut_dir else self._settings.get("plutonium_dir", ""),
-            "game_dir": str(game_dir) if game_dir else self._settings.get("game_dir", ""),
+            "game_dir": str(game_dir) if game_dir else self._game_dir_setting(),
+            "game_dirs": {gid: self._game_dir_setting(gid) for gid in games_mod.GAME_ORDER},
             "work_root": str(work_root),
+            "base_work_root": str(self._base_work_root()),
             "plutonium_ok": plut_dir is not None,
             "game_ok": game_dir is not None,
             "plutonium_error": plut_err,
             "game_error": game_err,
             "free_disk_gb": self._free_disk_gb(work_root),
-            "cache_size_mb": round(_safe_dir_size_bytes(work_root) / (1024.0 * 1024.0), 2),
+            "cache_size_mb": round(cache_bytes / (1024.0 * 1024.0), 2),
+            "cache_map_count": len(map_dirs),
             "game_running": len(running_game) > 0,
             "game_processes": running_game,
             "initial_map": self._initial_map,
@@ -1035,11 +750,20 @@ class StudioAPI:
         plutonium_dir: str = "",
         game_dir: str = "",
         work_root: str | None = None,
+        game_id: str | None = None,
     ) -> dict[str, Any]:
+        gid = self._active_game if game_id is None else games_mod.normalize_game_id(game_id)
         self._cli_plutonium_dir = None
-        self._cli_game_dir = None
+        if gid == self._active_game:
+            self._cli_game_dir = None
         self._settings["plutonium_dir"] = (plutonium_dir or "").strip()
-        self._settings["game_dir"] = (game_dir or "").strip()
+        g_clean = (game_dir or "").strip()
+        gds = dict(self._settings.get("game_dirs") or {})
+        gds[gid] = g_clean
+        self._settings["game_dirs"] = gds
+        if gid == "iw5":
+            self._settings["game_dir"] = g_clean
+        self._settings["active_game"] = self._active_game
         if work_root is not None:
             self._cli_work_root = None
             self._settings["work_root"] = (work_root or "").strip()
@@ -1063,13 +787,13 @@ class StudioAPI:
             return {"ok": True, "cancelled": True, "settings": self.get_settings()}
         chosen = res[0] if isinstance(res, (list, tuple)) else str(res)
         if which == "plutonium_dir":
-            st = self.save_settings(chosen, self._settings.get("game_dir", ""), None)
+            st = self.save_settings(chosen, self._game_dir_setting(), None)
         elif which == "game_dir":
             st = self.save_settings(self._settings.get("plutonium_dir", ""), chosen, None)
         else:
             st = self.save_settings(
                 self._settings.get("plutonium_dir", ""),
-                self._settings.get("game_dir", ""),
+                self._game_dir_setting(),
                 chosen,
             )
         return {"ok": True, "cancelled": False, "path": chosen, "settings": st}
@@ -1080,24 +804,15 @@ class StudioAPI:
     def _find_map_dirs(self, mapname: str) -> tuple[Path, Path | None, Path | None]:
         """Return (map_work_dir, botnav_dir_or_none, ff_path_or_none)."""
         cap_mod.require_safe_map_name(mapname)
+        adapter = self._adapter()
+        prof = adapter.profile
         work_root = self._effective_work_root()
         map_work = (work_root / mapname).resolve()
         plut_dir, _ = self._resolve_plutonium_dir()
         game_dir, _ = self._resolve_game_dir(plut_dir)
 
-        botnav_dir: Path | None = None
-        ff_path: Path | None = None
-        if plut_dir is not None:
-            botnav_dir = cli_mod._default_map_out_dir(mapname, plut_dir, game_dir)
-            try:
-                ff_path = cap_mod.find_map_ff(mapname, plut_dir, game_dir)
-            except cap_mod.CaptureError:
-                ff_path = None
-        elif game_dir is not None and (game_dir / "usermaps" / mapname).is_dir():
-            botnav_dir = (game_dir / "usermaps" / mapname / "botnav").resolve()
-            cand_ff = game_dir / "usermaps" / mapname / f"{mapname}.ff"
-            if cand_ff.is_file():
-                ff_path = cand_ff.resolve()
+        botnav_dir = prof.custom_nav_dir(plut_dir, game_dir, mapname)
+        ff_path = adapter.find_map_ff(mapname, plut_dir, game_dir)
         return map_work, botnav_dir, ff_path
 
     def _read_overrides_for_map(self, map_work: Path, botnav_dir: Path | None) -> tuple[dict[str, Any], bool]:
@@ -1114,17 +829,24 @@ class StudioAPI:
                     )
                     return norm, has_any
                 except Exception:
-                    pass
+                    # Fail safe: treat an unreadable/corrupt non-empty overrides file as present
+                    # so stale-work detection never silently hides or discards user edits.
+                    try:
+                        if cand.stat().st_size > 0:
+                            return _normalize_overrides(None), True
+                    except OSError:
+                        return _normalize_overrides(None), True
         return _normalize_overrides(None), False
 
     def _is_work_newer_than_saved(self, mapname: str, map_work: Path, botnav_dir: Path | None) -> bool:
         if botnav_dir is None:
             return False
-        w_bna = map_work / f"{mapname}.bna"
-        s_bna = botnav_dir / f"{mapname}.bna"
-        if not w_bna.is_file():
+        prof = self._profile()
+        w_bna = prof.resolve_file_for_ext(map_work, mapname, ".bna")
+        s_bna = prof.resolve_file_for_ext(botnav_dir, mapname, ".bna")
+        if w_bna is None or not w_bna.is_file():
             return False
-        if not s_bna.is_file():
+        if s_bna is None or not s_bna.is_file():
             return True
         try:
             return w_bna.stat().st_size != s_bna.stat().st_size or (
@@ -1134,58 +856,50 @@ class StudioAPI:
             return False
 
     def list_maps(self) -> dict[str, Any]:
+        adapter = self._adapter()
+        prof = adapter.profile
         plut_dir, _ = self._resolve_plutonium_dir()
         game_dir, _ = self._resolve_game_dir(plut_dir)
         work_root = self._effective_work_root()
 
         entries: dict[str, dict[str, Any]] = {}
-        if plut_dir is not None:
-            for m in cap_mod.list_usermaps(plut_dir, game_dir):
-                name = m["map"]
-                entries[name] = {
-                    "map": name,
-                    "ff_path": m["ff_path"],
-                    "botnav_dir": m["botnav_dir"],
-                    "saved_to_map": bool(m.get("custom_baked", m["baked"])),
-                    "builtin_baked": bool(m.get("builtin_baked", False)),
-                    "builtin_bna_path": str(m.get("builtin_bna_path", "")),
-                    "present_files": int(m["present_files"]),
-                    "from_usermaps": True,
-                }
+        for m in adapter.discover_maps(plut_dir, game_dir):
+            name = m["map"]
+            entries[name] = {
+                "map": name,
+                "ff_path": m.get("ff_path", ""),
+                "botnav_dir": m.get("botnav_dir", ""),
+                "saved_to_map": bool(m.get("custom_baked", m.get("saved_to_map", m.get("baked")))),
+                "builtin_baked": bool(m.get("builtin_baked", False)),
+                "builtin_bna_path": str(m.get("builtin_bna_path", "")),
+                "present_files": int(m.get("present_files", 0)),
+                "from_usermaps": bool(m.get("from_usermaps", False)),
+            }
 
         if work_root.is_dir():
             for child in sorted(work_root.iterdir()):
-                if not child.is_dir():
+                if not child.is_dir() or _is_junction_or_link(child):
                     continue
                 name = child.name
                 if not cap_mod.is_safe_map_name(name):
                     continue
                 if not (
                     (child / "preview_2d.json").is_file()
-                    or (child / f"{name}.bna").is_file()
+                    or prof.resolve_file_for_ext(child, name, ".bna") is not None
                     or (child / "last_error.log").is_file()
                 ):
                     continue
                 if name not in entries:
-                    botnav_dir = (
-                        cli_mod._default_map_out_dir(name, plut_dir, game_dir) if plut_dir is not None else None
-                    )
-                    saved_cnt = (
-                        sum(1 for ext in SHIPPING_EXTS if (botnav_dir / f"{name}{ext}").is_file())
-                        if botnav_dir is not None
-                        else 0
-                    )
-                    builtin_bna = (
-                        (plut_dir / "plugins" / "bwded" / "data" / f"{name}.bna")
-                        if plut_dir is not None
-                        else None
-                    )
-                    is_builtin = bool(builtin_bna is not None and builtin_bna.is_file())
+                    botnav_dir = prof.custom_nav_dir(plut_dir, game_dir, name)
+                    saved_cnt = prof.count_shipping_files(botnav_dir, name)
+                    stock_dir = prof.stock_nav_dir(plut_dir, name)
+                    builtin_bna = prof.resolve_file_for_ext(stock_dir, name, ".bna")
+                    is_builtin = builtin_bna is not None
                     entries[name] = {
                         "map": name,
                         "ff_path": "",
                         "botnav_dir": str(botnav_dir) if botnav_dir else "",
-                        "saved_to_map": saved_cnt == len(SHIPPING_EXTS),
+                        "saved_to_map": saved_cnt == len(prof.required_exts),
                         "builtin_baked": is_builtin,
                         "builtin_bna_path": str(builtin_bna.resolve()) if is_builtin and builtin_bna else "",
                         "present_files": saved_cnt,
@@ -1193,25 +907,32 @@ class StudioAPI:
                     }
 
         rows: list[dict[str, Any]] = []
-        for name in sorted(entries.keys(), key=map_names.map_sort_key):
+        for name in sorted(entries.keys(), key=lambda m: map_names.map_sort_key(m, game=prof.game_id)):
             e = entries[name]
             map_work = work_root / name
             botnav_dir = Path(e["botnav_dir"]) if e["botnav_dir"] else None
-            work_present = sum(1 for ext in SHIPPING_EXTS if (map_work / f"{name}{ext}").is_file())
+            work_present = prof.count_shipping_files(map_work, name)
             has_repack = (map_work / "repack_cache.npz").is_file()
             has_error = (map_work / "last_error.log").is_file()
             ov, has_ov = self._read_overrides_for_map(map_work, botnav_dir)
-            custom_baked = e["saved_to_map"] or (work_present == len(SHIPPING_EXTS))
+            src_info = self._inspect_nav_sources(name, map_work, botnav_dir, plut_dir, has_ov)
+            is_stale_work = bool(src_info["is_stale_work"])
+            nav_source = str(src_info["nav_source"])
+            custom_baked = bool(e["saved_to_map"] or (work_present == len(prof.required_exts) and not is_stale_work))
             builtin_baked = bool(e.get("builtin_baked", False))
             baked = custom_baked or builtin_baked
-            has_preview = bool((map_work / "preview_2d.json").is_file() or custom_baked or builtin_baked)
+            has_preview = bool(
+                (not is_stale_work and (map_work / "preview_2d.json").is_file())
+                or custom_baked
+                or builtin_baked
+            )
 
             ready: bool | None = None
             warn_cnt = 0
             conn_pct: float | None = None
             req_rebake = False
             rdy_p = map_work / "readiness.json"
-            if rdy_p.is_file():
+            if nav_source == "work" and rdy_p.is_file():
                 try:
                     rd = json.loads(rdy_p.read_text(encoding="utf-8"))
                     ready = bool(rd.get("ready"))
@@ -1221,8 +942,10 @@ class StudioAPI:
                 except Exception:
                     pass
 
-            unsaved_changes = self._is_work_newer_than_saved(name, map_work, botnav_dir)
-            if custom_baked:
+            unsaved_changes = False if is_stale_work else self._is_work_newer_than_saved(name, map_work, botnav_dir)
+            if is_stale_work and builtin_baked:
+                status = "builtin"
+            elif custom_baked:
                 if has_ov or unsaved_changes:
                     status = "modified"
                 else:
@@ -1234,16 +957,21 @@ class StudioAPI:
 
             rows.append({
                 "map": name,
-                "display_name": map_names.display_name(name),
-                "label": map_names.format_map_label(name),
+                "game": prof.game_id,
+                "display_name": map_names.display_name(name, game=prof.game_id),
+                "label": map_names.format_map_label(name, game=prof.game_id),
                 "status": status,
+                "nav_source": nav_source,
+                "is_stale_work": is_stale_work,
+                "older_than_live": bool(src_info["older_than_live"]),
+                "available_sources": list(src_info["available_sources"]),
                 "baked": baked,
                 "custom_baked": custom_baked,
                 "builtin_baked": builtin_baked,
                 "builtin_bna_path": e.get("builtin_bna_path", ""),
                 "saved_to_map": e["saved_to_map"],
                 "unsaved_changes": unsaved_changes,
-                "present_files": max(e["present_files"], work_present),
+                "present_files": max(e["present_files"], 0 if is_stale_work else work_present),
                 "has_preview": has_preview,
                 "has_repack_cache": has_repack,
                 "has_overrides": has_ov,
@@ -1259,7 +987,106 @@ class StudioAPI:
                 "botnav_dir": e["botnav_dir"],
             })
 
-        return {"ok": True, "maps": rows, "work_root": str(work_root)}
+        return {"ok": True, "game": prof.game_id, "maps": rows, "work_root": str(work_root)}
+
+    def _inspect_nav_sources(
+        self,
+        mapname: str,
+        map_work: Path,
+        botnav_dir: Path | None,
+        plut_dir: Path | None,
+        has_ov: bool = False,
+    ) -> dict[str, Any]:
+        """Inspect available nav sources (custom > builtin; work is uninstalled local cache)."""
+        prof = self._profile()
+        work_bna = prof.resolve_file_for_ext(map_work, mapname, ".bna")
+        custom_bna = prof.resolve_file_for_ext(botnav_dir, mapname, ".bna")
+        builtin_dir = prof.stock_nav_dir(plut_dir, mapname)
+        builtin_bna = prof.resolve_file_for_ext(builtin_dir, mapname, ".bna")
+
+        has_work = work_bna is not None and work_bna.is_file()
+        has_custom = custom_bna is not None and custom_bna.is_file()
+        has_builtin = builtin_bna is not None and builtin_bna.is_file()
+
+        def _mtime(p: Path | None) -> float:
+            if p is None or not p.is_file():
+                return 0.0
+            try:
+                return float(p.stat().st_mtime)
+            except OSError:
+                return 0.0
+
+        work_mtime = _mtime(work_bna) if has_work else 0.0
+        custom_mtime = _mtime(custom_bna) if has_custom else 0.0
+        builtin_mtime = _mtime(builtin_bna) if has_builtin else 0.0
+
+        avail_dirs: dict[str, Path] = {}
+        if has_custom and botnav_dir is not None:
+            avail_dirs["custom"] = botnav_dir
+        if has_builtin and builtin_dir is not None:
+            avail_dirs["builtin"] = builtin_dir
+        if has_work:
+            avail_dirs["work"] = map_work
+
+        work_older_than_builtin = bool(
+            has_work
+            and has_builtin
+            and (builtin_mtime - work_mtime) > 1.0
+            and not _same_file_content(work_bna, builtin_bna)
+        )
+        custom_older_than_builtin = bool(
+            has_custom
+            and has_builtin
+            and (builtin_mtime - custom_mtime) > 1.0
+            and not _same_file_content(custom_bna, builtin_bna)
+        )
+        is_stale_work = bool(work_older_than_builtin and (not has_ov) and (not has_custom))
+
+        live_source = "custom" if has_custom else ("builtin" if has_builtin else "none")
+        override = self._source_overrides.get((prof.game_id, mapname), "")
+        if override and override in avail_dirs:
+            nav_source = override
+            nav_dir: Path | None = avail_dirs[override]
+        elif has_custom and botnav_dir is not None:
+            if has_work and (work_mtime - custom_mtime) > 1.0:
+                nav_source = "work"
+                nav_dir = map_work
+            else:
+                nav_source = "custom"
+                nav_dir = botnav_dir
+        elif has_work and not is_stale_work:
+            nav_source = "work"
+            nav_dir = map_work
+        elif has_builtin and builtin_dir is not None:
+            nav_source = "builtin"
+            nav_dir = builtin_dir
+        elif has_work:
+            nav_source = "work"
+            nav_dir = map_work
+        else:
+            nav_source = "none"
+            nav_dir = None
+
+        read_only = nav_source == "builtin"
+        older_than_live = bool(
+            (nav_source == "work" and work_older_than_builtin)
+            or (nav_source == "custom" and custom_older_than_builtin)
+        )
+        return {
+            "nav_dir": nav_dir,
+            "nav_source": nav_source,
+            "read_only": read_only,
+            "avail_dirs": avail_dirs,
+            "available_sources": [k for k in ("custom", "builtin", "work") if k in avail_dirs],
+            "is_stale_work": is_stale_work,
+            "work_older_than_live": work_older_than_builtin,
+            "older_than_live": older_than_live,
+            "live_source": live_source,
+            "source_override": override if override in avail_dirs else "",
+            "work_bna_mtime": work_mtime,
+            "builtin_bna_mtime": builtin_mtime,
+            "custom_bna_mtime": custom_mtime,
+        }
 
     def _resolve_nav_source(
         self,
@@ -1267,17 +1094,13 @@ class StudioAPI:
         map_work: Path,
         botnav_dir: Path | None,
         plut_dir: Path | None,
+        has_ov: bool | None = None,
     ) -> tuple[Path | None, str, bool]:
         """Return (nav_dir, source_tag, read_only) for inspecting baked or Built-in maps."""
-        if (map_work / f"{mapname}.bna").is_file():
-            return map_work, "work", False
-        if botnav_dir is not None and (botnav_dir / f"{mapname}.bna").is_file():
-            return botnav_dir, "custom", False
-        if plut_dir is not None:
-            builtin_dir = plut_dir / "plugins" / "bwded" / "data"
-            if (builtin_dir / f"{mapname}.bna").is_file():
-                return builtin_dir, "builtin", True
-        return None, "none", False
+        if has_ov is None:
+            _ov, has_ov = self._read_overrides_for_map(map_work, botnav_dir)
+        info = self._inspect_nav_sources(mapname, map_work, botnav_dir, plut_dir, bool(has_ov))
+        return info["nav_dir"], str(info["nav_source"]), bool(info["read_only"])
 
     def _load_live_preview_cached(
         self,
@@ -1290,19 +1113,21 @@ class StudioAPI:
         disabled_links: set[int],
         preview_2d_mtime: float,
     ) -> tuple[dict[str, Any], dict[str, bool]]:
-        sig_parts: list[Any] = [str(nav_dir), source, read_only, preview_2d_mtime, tuple(sorted(disabled_links))]
-        for ext in SHIPPING_EXTS:
-            p = nav_dir / f"{mapname}{ext}"
-            if p.is_file():
+        prof = self._profile()
+        sig_parts: list[Any] = [prof.game_id, str(nav_dir), source, read_only, preview_2d_mtime, tuple(sorted(disabled_links))]
+        for ext in prof.required_exts + prof.optional_exts:
+            p = prof.resolve_file_for_ext(nav_dir, mapname, ext)
+            if p is not None and p.is_file():
                 try:
                     st = p.stat()
-                    sig_parts.append((ext, st.st_size, int(st.st_mtime_ns)))
+                    sig_parts.append((ext, p.name, st.st_size, int(st.st_mtime_ns)))
                 except OSError:
-                    sig_parts.append((ext, 0, 0))
+                    sig_parts.append((ext, p.name, 0, 0))
             else:
-                sig_parts.append((ext, -1, 0))
+                sig_parts.append((ext, "", -1, 0))
         sig = tuple(sig_parts)
-        cached = self._preview_cache.get(mapname)
+        cache_key = (prof.game_id, mapname)
+        cached = self._preview_cache.get(cache_key)
         if cached is not None and cached[0] == sig:
             return cached[1], cached[2]
 
@@ -1311,10 +1136,11 @@ class StudioAPI:
             nav_dir,
             source=source,
             read_only=read_only,
+            profile=prof,
             base_preview_2d=base_preview_2d,
             disabled_links=disabled_links,
         )
-        self._preview_cache[mapname] = (sig, preview, flags)
+        self._preview_cache[cache_key] = (sig, preview, flags)
         return preview, flags
 
     def load_map(self, mapname: str) -> dict[str, Any]:
@@ -1323,38 +1149,49 @@ class StudioAPI:
         except cap_mod.CaptureError as exc:
             return {"ok": False, "error": str(exc)}
 
+        prof = self._profile()
         map_work, botnav_dir, ff_path = self._find_map_dirs(mapname)
         plut_dir, _ = self._resolve_plutonium_dir()
-        preview_p = map_work / "preview_2d.json"
-        readiness_p = map_work / "readiness.json"
-
-        base_preview_2d: dict[str, Any] | None = None
-        preview_2d_mtime = 0.0
-        readiness: dict[str, Any] | None = None
-        if preview_p.is_file():
-            try:
-                preview_2d_mtime = float(preview_p.stat().st_mtime)
-                base_preview_2d = json.loads(preview_p.read_text(encoding="utf-8"))
-            except Exception:
-                base_preview_2d = None
-        if readiness_p.is_file():
-            try:
-                readiness = json.loads(readiness_p.read_text(encoding="utf-8"))
-            except Exception:
-                readiness = None
 
         overrides_obj, has_ov = self._read_overrides_for_map(map_work, botnav_dir)
         disabled_set = {int(x) for x in (overrides_obj.get("disabled_links") or ())}
-        work_shipping = sum(1 for ext in SHIPPING_EXTS if (map_work / f"{mapname}{ext}").is_file())
-        saved_shipping = (
-            sum(1 for ext in SHIPPING_EXTS if (botnav_dir / f"{mapname}{ext}").is_file())
-            if botnav_dir is not None
-            else 0
-        )
+        work_shipping = prof.count_shipping_files(map_work, mapname)
+        saved_shipping = prof.count_shipping_files(botnav_dir, mapname)
 
-        nav_dir, nav_source, read_only = self._resolve_nav_source(mapname, map_work, botnav_dir, plut_dir)
+        src_info = self._inspect_nav_sources(mapname, map_work, botnav_dir, plut_dir, has_ov)
+        nav_dir = src_info["nav_dir"]
+        nav_source = str(src_info["nav_source"])
+        read_only = bool(src_info["read_only"])
+
+        # CRITICAL: Never read work/<map>/{preview_2d.json,readiness.json} when viewing
+        # a non-work source (builtin/custom), so stale scratch metadata cannot contaminate live views.
+        base_preview_2d: dict[str, Any] | None = None
+        preview_2d_mtime = 0.0
+        readiness: dict[str, Any] | None = None
+        if nav_source == "work":
+            preview_p = map_work / "preview_2d.json"
+            readiness_p = map_work / "readiness.json"
+            if preview_p.is_file():
+                try:
+                    preview_2d_mtime = float(preview_p.stat().st_mtime)
+                    base_preview_2d = json.loads(preview_p.read_text(encoding="utf-8"))
+                except Exception:
+                    base_preview_2d = None
+            if readiness_p.is_file():
+                try:
+                    readiness = json.loads(readiness_p.read_text(encoding="utf-8"))
+                except Exception:
+                    readiness = None
+
         preview: dict[str, Any] | None = None
-        overlay_flags = {"has_zones": False, "has_vantages": False, "has_foliage": False, "has_sky": False}
+        overlay_flags = {
+            "has_zones": False,
+            "has_vantages": False,
+            "has_foliage": False,
+            "has_sky": False,
+            "has_water": False,
+            "has_tanks": False,
+        }
         if nav_dir is not None:
             try:
                 preview, overlay_flags = self._load_live_preview_cached(
@@ -1363,7 +1200,7 @@ class StudioAPI:
                     source=nav_source,
                     read_only=read_only,
                     base_preview_2d=base_preview_2d,
-                    disabled_links=disabled_set,
+                    disabled_links=set() if nav_source == "builtin" else disabled_set,
                     preview_2d_mtime=preview_2d_mtime,
                 )
             except Exception:
@@ -1371,51 +1208,20 @@ class StudioAPI:
         elif base_preview_2d is not None:
             preview = base_preview_2d
 
-        if readiness is None and preview is not None:
-            oc = preview.get("overlay_counts") or {}
-            links_list = preview.get("links") or ()
-            active_links_cnt = sum(1 for lk in links_list if not lk.get("disabled"))
-            readiness = {
-                "schema": "bwr-readiness-v1",
-                "map": mapname,
-                "ready": True,
-                "read_only": read_only,
-                "source": nav_source,
-                "bounds": preview.get("bounds"),
-                "spawn_total": len(preview.get("spawns") or ()),
-                "spawn_snapped": len(preview.get("spawns") or ()),
-                "spawn_connected": len(preview.get("spawns") or ()),
-                "spawn_connectivity_pct": 100.0,
-                "warnings": [],
-                "counts": {
-                    "areas": int(oc.get("areas", len(preview.get("areas") or ()))),
-                    "portals": int(oc.get("portals", len(preview.get("portals") or ()))),
-                    "links_total": len(links_list),
-                    "links_active": active_links_cnt,
-                    "zones": int(oc.get("zones", len(preview.get("zones") or ()))),
-                    "vantages": int(oc.get("vantages", len(preview.get("vantages") or ()))),
-                    "foliage": int(oc.get("foliage", len(preview.get("foliage") or ()))),
-                    "sky_domes": int(oc.get("sky_domes", 0)),
-                },
-            }
-
         cache_p = map_work / "repack_cache.npz"
         cache_mb = round(cache_p.stat().st_size / (1024.0 * 1024.0), 2) if cache_p.is_file() else 0.0
-        bvo1_src = (nav_dir / f"{mapname}.bvo1") if nav_dir is not None else (map_work / f"{mapname}.bvo1")
-        if not bvo1_src.is_file() and botnav_dir is not None:
-            bvo1_src = botnav_dir / f"{mapname}.bvo1"
+        bvo1_src = prof.resolve_file_for_ext(nav_dir, mapname, ".bvo1") or prof.resolve_file_for_ext(map_work, mapname, ".bvo1")
+        if bvo1_src is None and botnav_dir is not None:
+            bvo1_src = prof.resolve_file_for_ext(botnav_dir, mapname, ".bvo1")
         obbs_count = (
             len(preview.get("foliage") or ())
             if preview is not None and "foliage" in preview
-            else _read_bvo1_obb_count(bvo1_src)
+            else (_read_bvo1_obb_count(bvo1_src) if bvo1_src is not None else None)
         )
 
-        builtin_bna = (
-            (plut_dir / "plugins" / "bwded" / "data" / f"{mapname}.bna")
-            if plut_dir is not None
-            else None
-        )
-        builtin_baked = bool(builtin_bna is not None and builtin_bna.is_file())
+        stock_dir = prof.stock_nav_dir(plut_dir, mapname)
+        builtin_bna = prof.resolve_file_for_ext(stock_dir, mapname, ".bna")
+        builtin_baked = builtin_bna is not None
         mesh_cache_p = map_work / "preview_3d.npz"
         has_3d_mesh = bool(mesh_cache_p.is_file() or (ff_path is not None and ff_path.is_file()))
 
@@ -1427,32 +1233,53 @@ class StudioAPI:
             except OSError:
                 last_error_text = ""
 
+        has_work_cache = bool(map_work.is_dir() and not _is_junction_or_link(map_work))
+        work_cache_mb = round(_safe_dir_size_bytes(map_work) / (1024.0 * 1024.0), 2) if has_work_cache else 0.0
+        repack_cache_stale = self._is_repack_cache_stale_for_custom(mapname, map_work, botnav_dir, src_info)
+
+        disp_name = map_names.display_name(mapname, game=prof.game_id)
+        disp_label = map_names.format_map_label(mapname, game=prof.game_id)
         return {
             "ok": True,
+            "game": prof.game_id,
             "map": mapname,
-            "display_name": map_names.display_name(mapname),
-            "label": map_names.format_map_label(mapname),
+            "display_name": disp_name,
+            "label": disp_label,
             "preview": preview,
             "readiness": readiness,
             "overrides": overrides_obj,
             "meta": {
-                "display_name": map_names.display_name(mapname),
-                "label": map_names.format_map_label(mapname),
+                "game": prof.game_id,
+                "game_profile": prof.to_dict(),
+                "display_name": disp_name,
+                "label": disp_label,
                 "work_dir": str(map_work),
+                "has_work_cache": has_work_cache,
+                "work_cache_mb": work_cache_mb,
+                "repack_cache_stale": repack_cache_stale,
                 "botnav_dir": str(botnav_dir) if botnav_dir else "",
+                "stock_nav_dir": str(stock_dir) if stock_dir else "",
                 "ff_path": str(ff_path) if ff_path else "",
                 "nav_source": nav_source,
                 "read_only": read_only,
+                "available_sources": list(src_info["available_sources"]),
+                "is_stale_work": bool(src_info["is_stale_work"]),
+                "work_older_than_live": bool(src_info["work_older_than_live"]),
+                "older_than_live": bool(src_info["older_than_live"]),
+                "live_source": str(src_info["live_source"]),
+                "source_override": str(src_info["source_override"]),
                 "has_preview": preview is not None,
                 "has_3d_mesh": has_3d_mesh,
-                "has_zones": overlay_flags["has_zones"],
-                "has_vantages": overlay_flags["has_vantages"],
-                "has_foliage": overlay_flags["has_foliage"],
-                "has_sky": overlay_flags["has_sky"],
+                "has_zones": overlay_flags.get("has_zones", False),
+                "has_vantages": overlay_flags.get("has_vantages", False),
+                "has_foliage": overlay_flags.get("has_foliage", False),
+                "has_sky": overlay_flags.get("has_sky", False),
+                "has_water": overlay_flags.get("has_water", False),
+                "has_tanks": overlay_flags.get("has_tanks", False),
                 "has_repack_cache": cache_p.is_file(),
                 "repack_cache_mb": cache_mb,
-                "has_all_shipping_work": work_shipping == len(SHIPPING_EXTS),
-                "saved_to_map": saved_shipping == len(SHIPPING_EXTS),
+                "has_all_shipping_work": work_shipping == len(prof.required_exts),
+                "saved_to_map": saved_shipping == len(prof.required_exts),
                 "builtin_baked": builtin_baked,
                 "builtin_bna_path": str(builtin_bna.resolve()) if builtin_baked and builtin_bna else "",
                 "unsaved_changes": self._is_work_newer_than_saved(mapname, map_work, botnav_dir),
@@ -1471,44 +1298,51 @@ class StudioAPI:
         except cap_mod.CaptureError as exc:
             return {"ok": False, "error": str(exc)}
 
+        adapter = self._adapter()
+        prof = adapter.profile
         map_work, botnav_dir, ff_path = self._find_map_dirs(mapname)
+        plut_dir, _ = self._resolve_plutonium_dir()
+        game_dir, _ = self._resolve_game_dir(plut_dir)
+        _ov, has_ov = self._read_overrides_for_map(map_work, botnav_dir)
+        nav_dir, nav_source, read_only = self._resolve_nav_source(
+            mapname, map_work, botnav_dir, plut_dir, has_ov=has_ov
+        )
         bounds: dict[str, float] | None = None
-        cached_prev = self._preview_cache.get(mapname)
-        if cached_prev is not None:
+        cached_prev = self._preview_cache.get((prof.game_id, mapname))
+        if cached_prev is not None and cached_prev[0][2] == nav_source:
             bounds = cached_prev[1].get("bounds")
-        elif (map_work / "preview_2d.json").is_file():
+        elif nav_source == "work" and (map_work / "preview_2d.json").is_file():
             try:
                 bounds = json.loads((map_work / "preview_2d.json").read_text(encoding="utf-8")).get("bounds")
             except Exception:
                 bounds = None
-        else:
-            plut_dir, _ = self._resolve_plutonium_dir()
-            nav_dir, nav_source, read_only = self._resolve_nav_source(mapname, map_work, botnav_dir, plut_dir)
-            if nav_dir is not None:
-                try:
-                    prev, _fl = self._load_live_preview_cached(
-                        mapname,
-                        nav_dir,
-                        source=nav_source,
-                        read_only=read_only,
-                        base_preview_2d=None,
-                        disabled_links=set(),
-                        preview_2d_mtime=0.0,
-                    )
-                    bounds = prev.get("bounds")
-                except Exception:
-                    bounds = None
+        elif nav_dir is not None:
+            try:
+                prev, _fl = self._load_live_preview_cached(
+                    mapname,
+                    nav_dir,
+                    source=nav_source,
+                    read_only=read_only,
+                    base_preview_2d=None,
+                    disabled_links=set(),
+                    preview_2d_mtime=0.0,
+                )
+                bounds = prev.get("bounds")
+            except Exception:
+                bounds = None
 
-        import pipeline
-
-        mesh_3d, props_mesh, was_cached = pipeline.load_or_build_preview_3d_mesh(
+        mesh_3d, props_mesh, was_cached = adapter.build_preview_3d_mesh(
             mapname,
-            ff_path,
+            map_work,
+            nav_dir,
+            ff_path=ff_path,
             bounds=bounds,
-            cache_path=map_work / "preview_3d.npz",
+            plut_dir=plut_dir,
+            game_dir=game_dir,
         )
         return {
             "ok": True,
+            "game": prof.game_id,
             "map": mapname,
             "cached": was_cached,
             "mesh_3d": mesh_3d,
@@ -1573,6 +1407,24 @@ class StudioAPI:
         loaded["saved_overrides_path"] = str(ov_path)
         return loaded
 
+    def _is_repack_cache_stale_for_custom(
+        self,
+        mapname: str,
+        map_work: Path,
+        botnav_dir: Path | None,
+        src_info: dict[str, Any],
+    ) -> bool:
+        """Return True when active source is 'custom' and local repack_cache belongs to a different/older work bake."""
+        if str(src_info.get("nav_source")) != "custom" or botnav_dir is None:
+            return False
+        if not (map_work / "repack_cache.npz").is_file():
+            return False
+        prof = self._profile()
+        return not _same_file_content(
+            prof.resolve_file_for_ext(map_work, mapname, ".bna"),
+            prof.resolve_file_for_ext(botnav_dir, mapname, ".bna"),
+        )
+
     def repack_map(
         self,
         mapname: str,
@@ -1584,14 +1436,29 @@ class StudioAPI:
             return {"ok": False, "error": str(exc)}
 
         map_work, botnav_dir, ff_path = self._find_map_dirs(mapname)
+        plut_dir, _ = self._resolve_plutonium_dir()
+        prev_ov, has_ov = self._read_overrides_for_map(map_work, botnav_dir)
+        src_info = self._inspect_nav_sources(mapname, map_work, botnav_dir, plut_dir, has_ov)
+        if str(src_info["nav_source"]) == "builtin":
+            return {
+                "ok": False,
+                "error": f"Cannot repack {mapname} while viewing the built-in shipped navmesh (read-only). Run Bake Custom Override first.",
+            }
         cache_p = map_work / "repack_cache.npz"
         if not cache_p.is_file():
             return {
                 "ok": False,
                 "error": f"No repack cache found for {mapname}. Run Bake Map first.",
             }
+        if self._is_repack_cache_stale_for_custom(mapname, map_work, botnav_dir, src_info):
+            return {
+                "ok": False,
+                "error": (
+                    f"Local repack cache for {mapname} is older than the installed usermaps override. "
+                    "Run Re-Bake Map first before repacking overrides so newer installed geometry is not reverted."
+                ),
+            }
 
-        prev_ov, _ = self._read_overrides_for_map(map_work, botnav_dir)
         ov_path = map_work / "botnav_overrides.json"
         if overrides_obj is not None:
             norm = _normalize_overrides(overrides_obj)
@@ -1603,7 +1470,9 @@ class StudioAPI:
 
         # If the user cleared all extra_foliage_keywords after previously adding them,
         # rebuild stock .bvo1 cleanly by temporarily removing the cached .bvo1 file.
-        bvo1_p = map_work / f"{mapname}.bvo1"
+        prof = self._profile()
+        game_dir, _ = self._resolve_game_dir(plut_dir)
+        bvo1_p = map_work / prof.file_name_for_ext(mapname, ".bvo1")
         bvo1_backup: bytes | None = None
         if prev_ov["extra_foliage_keywords"] and not norm["extra_foliage_keywords"] and bvo1_p.is_file():
             bvo1_backup = bvo1_p.read_bytes()
@@ -1612,7 +1481,14 @@ class StudioAPI:
         import overrides as ov_mod
 
         try:
-            res = ov_mod.repack_from_overrides(map_work, ov_path, ff_path=ff_path)
+            res = ov_mod.repack_from_overrides(
+                map_work,
+                ov_path,
+                ff_path=ff_path,
+                game_id=prof.game_id,
+                plut_dir=plut_dir,
+                game_dir=game_dir,
+            )
         except Exception as exc:
             if bvo1_backup is not None and not bvo1_p.is_file():
                 bvo1_p.write_bytes(bvo1_backup)
@@ -1626,6 +1502,7 @@ class StudioAPI:
     # Background Bake Worker (Subprocess + Live Progress + Cancel)
     # ------------------------------------------------------------------
     def _build_bake_cmd(self, mapname: str, workers: int) -> list[str]:
+        prof = self._profile()
         work_root = self._effective_work_root()
         plut_dir, _ = self._resolve_plutonium_dir()
         game_dir, _ = self._resolve_game_dir(plut_dir)
@@ -1635,6 +1512,7 @@ class StudioAPI:
         else:
             cmd = [sys.executable, "-u", str(GUI_DIR / "app.py"), "--run-cli"]
 
+        cmd.extend(["--game", prof.game_id])
         if plut_dir is not None:
             cmd.extend(["--plutonium-dir", str(plut_dir)])
         if game_dir is not None:
@@ -1646,6 +1524,26 @@ class StudioAPI:
         ov_path = map_work / "botnav_overrides.json"
         if ov_path.is_file():
             cmd.extend(["--overrides", str(ov_path)])
+        return cmd
+
+    def _build_batch_bake_cmd(self, mapnames: list[str], workers: int) -> list[str]:
+        prof = self._profile()
+        work_root = self._effective_work_root()
+        plut_dir, _ = self._resolve_plutonium_dir()
+        game_dir, _ = self._resolve_game_dir(plut_dir)
+
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable, "--run-cli"]
+        else:
+            cmd = [sys.executable, "-u", str(GUI_DIR / "app.py"), "--run-cli"]
+
+        cmd.extend(["--game", prof.game_id])
+        if plut_dir is not None:
+            cmd.extend(["--plutonium-dir", str(plut_dir)])
+        if game_dir is not None:
+            cmd.extend(["--game-dir", str(game_dir)])
+        cmd.extend(["--work-root", str(work_root)])
+        cmd.extend(["bake-batch", *mapnames, "--workers", str(max(1, min(int(workers), 16)))])
         return cmd
 
     def _persist_error_log(
@@ -1704,7 +1602,9 @@ class StudioAPI:
 
         # Fail-closed safety checks before launching anything
         try:
-            cap_mod.refuse_if_game_running()
+            adapter = self._adapter()
+            prof = adapter.profile
+            adapter.refuse_if_game_running()
             work_root = self._effective_work_root()
             work_root.mkdir(parents=True, exist_ok=True)
             cap_mod.check_free_disk_gb(work_root)
@@ -1713,8 +1613,9 @@ class StudioAPI:
                 raise cap_mod.CaptureError(plut_err or "Plutonium folder not found.")
             game_dir, game_err = self._resolve_game_dir(plut_dir)
             if game_dir is None:
-                raise cap_mod.CaptureError(game_err or "MW3 game folder not found.")
-            cap_mod.find_map_ff(mapname, plut_dir, game_dir)
+                raise cap_mod.CaptureError(game_err or f"{prof.display_name} game folder not found.")
+            if adapter.find_map_ff(mapname, plut_dir, game_dir) is None and prof.game_id == "iw5":
+                cap_mod.find_map_ff(mapname, plut_dir, game_dir)
         except cap_mod.CaptureError as exc:
             err_p, err_txt = self._persist_error_log(mapname, str(exc), [str(exc)])
             return {"ok": False, "error": str(exc), "error_log_path": err_p, "error_log_text": err_txt}
@@ -1778,7 +1679,9 @@ class StudioAPI:
             }
 
         try:
-            cap_mod.refuse_if_game_running()
+            adapter = self._adapter()
+            prof = adapter.profile
+            adapter.refuse_if_game_running()
             work_root = self._effective_work_root()
             work_root.mkdir(parents=True, exist_ok=True)
             cap_mod.check_free_disk_gb(work_root)
@@ -1787,9 +1690,10 @@ class StudioAPI:
                 raise cap_mod.CaptureError(plut_err or "Plutonium folder not found.")
             game_dir, game_err = self._resolve_game_dir(plut_dir)
             if game_dir is None:
-                raise cap_mod.CaptureError(game_err or "MW3 game folder not found.")
-            for m in queue:
-                cap_mod.find_map_ff(m, plut_dir, game_dir)
+                raise cap_mod.CaptureError(game_err or f"{prof.display_name} game folder not found.")
+            if prof.game_id == "iw5":
+                for m in queue:
+                    cap_mod.find_map_ff(m, plut_dir, game_dir)
         except cap_mod.CaptureError as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -1914,7 +1818,7 @@ class StudioAPI:
                 return False, True, None, None, None, None
             if rc == 0:
                 self._clear_error_log(mapname)
-                self._preview_cache.pop(mapname, None)
+                self._preview_cache.pop((self._active_game, mapname), None)
                 rdy_obj = None
                 rdy_p = self._effective_work_root() / mapname / "readiness.json"
                 if rdy_p.is_file():
@@ -1967,13 +1871,96 @@ class StudioAPI:
                     {"map": mapname, "error": err_msg or "Bake failed.", "error_log_path": err_p}
                 ]
 
+    def _parse_rpc_batch_failures(
+        self,
+        queue: list[str],
+        err_txt: str | None,
+        err_msg: str | None,
+        err_p: str | None,
+    ) -> tuple[list[str], list[dict[str, Any]]]:
+        """Extract exact per-map FAIL lines from a multi-map RPC batch failure instead of blaming queue[0]."""
+        q_set = set(queue)
+        parsed_failed: list[dict[str, Any]] = []
+        failed_names: set[str] = set()
+        haystack = "\n".join(s for s in (err_txt or "", err_msg or "") if s)
+        for m in re.finditer(r"^\s*FAIL\s+(mp_[a-z0-9_-]+):\s*(.+?)\s*$", haystack, flags=re.MULTILINE):
+            mp = m.group(1)
+            reason = m.group(2).strip() or "Batch bake failed."
+            if mp in q_set and mp not in failed_names:
+                failed_names.add(mp)
+                mp_err_p = err_p
+                if mp != queue[0]:
+                    mp_err_p, _ = self._persist_error_log(mp, reason, haystack.splitlines())
+                parsed_failed.append({"map": mp, "error": reason, "error_log_path": mp_err_p})
+        if parsed_failed:
+            completed = [m for m in queue if m not in failed_names]
+            return completed, parsed_failed
+        return [], [{"map": queue[0], "error": err_msg or "Batch bake failed.", "error_log_path": err_p}]
+
     def _batch_bake_worker(self, queue: list[str], workers: int) -> None:
         total = len(queue)
+        prof = self._profile()
         completed: list[str] = []
         failed: list[dict[str, Any]] = []
         last_err_p: str | None = None
         last_err_txt: str | None = None
         last_rdy: dict[str, Any] | None = None
+
+        if prof.uses_live_rpc_batch and total >= 1:
+            # RPC-backed games (e.g. WaW T4) run a single persistent bake-batch process
+            # so one isolated t4mp.exe -dedicated stays alive across the entire queue.
+            cmd = self._build_batch_bake_cmd(queue, workers)
+            ok, cancelled, err_msg, err_p, err_txt, rdy = self._run_one_bake_subprocess(
+                queue[0], cmd, batch_idx=1, batch_total=1, is_batch=False
+            )
+            if not cancelled:
+                if ok:
+                    completed = list(queue)
+                    last_rdy = rdy
+                else:
+                    last_err_p = err_p
+                    last_err_txt = err_txt
+                    completed, failed = self._parse_rpc_batch_failures(queue, err_txt, err_msg, err_p)
+                    if failed and failed[0]["map"] != queue[0]:
+                        last_err_p = failed[0].get("error_log_path") or err_p
+                # Remove stale last_error.log for every map that succeeded in this RPC batch
+                for mp in completed:
+                    mp_err = self._effective_work_root() / mp / "last_error.log"
+                    if mp_err.is_file():
+                        try:
+                            mp_err.unlink()
+                        except OSError:
+                            pass
+            with self._bake_lock:
+                cancelled = bool(self._bake_state["cancelled"])
+                elapsed = round(time.monotonic() - self._bake_state["started_at"], 1)
+                self._bake_state["running"] = False
+                self._bake_state["done"] = True
+                self._bake_state["elapsed_s"] = elapsed
+                self._bake_state["batch_completed"] = list(completed)
+                self._bake_state["batch_failed"] = list(failed)
+                self._bake_state["readiness"] = last_rdy
+                if cancelled:
+                    self._bake_state["ok"] = False
+                    self._bake_state["stage"] = f"Batch cancelled ({len(completed)}/{total} done)"
+                    self._bake_state["stage_label"] = self._bake_state["stage"]
+                elif not failed:
+                    self._bake_state["ok"] = True
+                    self._bake_state["stage_idx"] = self._bake_state.get("stage_total", 8)
+                    self._bake_state["progress_pct"] = 100
+                    self._bake_state["pct"] = 100
+                    self._bake_state["stage"] = f"Batch complete ({len(completed)}/{total} baked)"
+                    self._bake_state["stage_label"] = self._bake_state["stage"]
+                else:
+                    self._bake_state["ok"] = False
+                    self._bake_state["progress_pct"] = 100
+                    self._bake_state["pct"] = 100
+                    self._bake_state["stage"] = f"Batch finished with {len(failed)} failure(s)"
+                    self._bake_state["stage_label"] = self._bake_state["stage"]
+                    self._bake_state["error"] = err_msg or "Batch bake failed."
+                    self._bake_state["error_log_path"] = last_err_p
+                    self._bake_state["error_log_text"] = last_err_txt
+            return
 
         for idx, mapname in enumerate(queue, 1):
             with self._bake_lock:
@@ -2123,19 +2110,44 @@ class StudioAPI:
     # Save into Map Folder, Export .zip, and Clear Temp Cache
     # ------------------------------------------------------------------
     def _resolve_shipping_source(self, mapname: str) -> tuple[Path, Path | None]:
+        prof = self._profile()
         map_work, botnav_dir, _ = self._find_map_dirs(mapname)
-        work_ok = all((map_work / f"{mapname}{ext}").is_file() for ext in SHIPPING_EXTS)
-        if work_ok:
-            return map_work, botnav_dir
-        if botnav_dir is not None and all((botnav_dir / f"{mapname}{ext}").is_file() for ext in SHIPPING_EXTS):
+        plut_dir, _ = self._resolve_plutonium_dir()
+        _ov, has_ov = self._read_overrides_for_map(map_work, botnav_dir)
+        info = self._inspect_nav_sources(mapname, map_work, botnav_dir, plut_dir, has_ov)
+        nav_source = str(info["nav_source"])
+        nav_dir = info["nav_dir"]
+
+        if nav_source == "builtin":
+            raise ValueError(
+                f"{mapname} is currently viewing the built-in shipped navmesh (read-only). "
+                "Switch to a custom/work source or run Bake Custom Override first."
+            )
+        if nav_source == "custom" and botnav_dir is not None:
+            if prof.has_all_shipping_files(botnav_dir, mapname):
+                return botnav_dir, botnav_dir
+            raise FileNotFoundError(
+                f"Active usermaps override for {mapname} is missing one or more of the 6 shipping files."
+            )
+        if nav_source == "work" and nav_dir is not None:
+            if prof.has_all_shipping_files(map_work, mapname):
+                return map_work, botnav_dir
+            raise FileNotFoundError(
+                f"Active local work cache for {mapname} is missing one or more of the 6 shipping files."
+            )
+
+        if botnav_dir is not None and prof.has_all_shipping_files(botnav_dir, mapname):
             return botnav_dir, botnav_dir
+        if prof.has_all_shipping_files(map_work, mapname):
+            return map_work, botnav_dir
         raise FileNotFoundError(f"All 6 baked navmesh files were not found for {mapname}. Run Bake Map first.")
 
     def save_to_map_folder(self, mapname: str, dest_dir: str | None = None) -> dict[str, Any]:
+        prof = self._profile()
         try:
             mapname = cap_mod.require_safe_map_name(mapname)
             src_dir, default_botnav = self._resolve_shipping_source(mapname)
-            validation = _validate_shipping_dir(mapname, src_dir)
+            validation = _validate_shipping_dir(mapname, src_dir, game_id=prof.game_id)
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -2149,12 +2161,15 @@ class StudioAPI:
                 "error": "Plutonium folder is not configured. Set Plutonium Folder in Settings first.",
             }
 
+        same_dir = src_dir.resolve() == out_dir.resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
         total_bytes = 0
         written: list[str] = []
-        for ext in SHIPPING_EXTS:
-            src_f = src_dir / f"{mapname}{ext}"
-            dst_f = out_dir / f"{mapname}{ext}"
+        for ext in prof.required_exts + prof.optional_exts:
+            src_f = prof.resolve_file_for_ext(src_dir, mapname, ext)
+            if src_f is None or not src_f.is_file():
+                continue
+            dst_f = out_dir / prof.file_name_for_ext(mapname, ext)
             if src_f.resolve() != dst_f.resolve():
                 _atomic_copy(src_f, dst_f)
             total_bytes += dst_f.stat().st_size
@@ -2169,18 +2184,21 @@ class StudioAPI:
 
         return {
             "ok": True,
+            "game": prof.game_id,
             "map": mapname,
             "out_dir": str(out_dir),
+            "already_saved": same_dir,
             "files_written": written,
             "bytes_total": total_bytes,
             "validation": validation,
         }
 
     def export_zip(self, mapname: str, dest_path: str | None = None) -> dict[str, Any]:
+        prof = self._profile()
         try:
             mapname = cap_mod.require_safe_map_name(mapname)
             src_dir, _ = self._resolve_shipping_source(mapname)
-            validation = _validate_shipping_dir(mapname, src_dir)
+            validation = _validate_shipping_dir(mapname, src_dir, game_id=prof.game_id)
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -2210,18 +2228,22 @@ class StudioAPI:
 
         entries: list[str] = []
         with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-            for ext in SHIPPING_EXTS:
-                src_f = src_dir / f"{mapname}{ext}"
-                arc = f"usermaps/{mapname}/botnav/{mapname}{ext}"
+            for ext in prof.required_exts + prof.optional_exts:
+                src_f = prof.resolve_file_for_ext(src_dir, mapname, ext)
+                if src_f is None or not src_f.is_file():
+                    continue
+                arc_name = prof.file_name_for_ext(mapname, ext)
+                arc = f"usermaps/{mapname}/botnav/{arc_name}"
                 zf.write(src_f, arcname=arc)
                 entries.append(arc)
-            zf.writestr("INSTALL.txt", _build_install_txt(mapname).encode("utf-8"))
+            zf.writestr("INSTALL.txt", _build_install_txt(mapname, game_id=prof.game_id).encode("utf-8"))
             entries.append("INSTALL.txt")
 
         os.replace(tmp, target)
         return {
             "ok": True,
             "cancelled": False,
+            "game": prof.game_id,
             "map": mapname,
             "zip_path": str(target),
             "entries": entries,
@@ -2229,24 +2251,140 @@ class StudioAPI:
             "validation": validation,
         }
 
+    def set_map_source(self, mapname: str, source: str) -> dict[str, Any]:
+        """Explicitly switch active inspection source ('builtin', 'work', 'custom', or 'auto')."""
+        try:
+            mapname = cap_mod.require_safe_map_name(mapname)
+        except cap_mod.CaptureError as exc:
+            return {"ok": False, "error": str(exc)}
+
+        src = (source or "").strip().lower()
+        if src not in ("builtin", "work", "custom", "auto"):
+            return {"ok": False, "error": f"Invalid nav source: {source!r}"}
+
+        gid = self._active_game
+        if src == "auto":
+            self._source_overrides.pop((gid, mapname), None)
+        else:
+            map_work, botnav_dir, _ff = self._find_map_dirs(mapname)
+            plut_dir, _ = self._resolve_plutonium_dir()
+            _ov, has_ov = self._read_overrides_for_map(map_work, botnav_dir)
+            info = self._inspect_nav_sources(mapname, map_work, botnav_dir, plut_dir, has_ov)
+            if src not in info["avail_dirs"]:
+                return {"ok": False, "error": f"Source '{src}' is not available for {mapname}."}
+            self._source_overrides[(gid, mapname)] = src
+
+        self._preview_cache.pop((gid, mapname), None)
+        return self.load_map(mapname)
+
+    def discard_stale_work_cache(self, mapname: str) -> dict[str, Any]:
+        """Remove a single map's stale work/<map>/ scratch folder via clear_map_cache()."""
+        try:
+            mapname = cap_mod.require_safe_map_name(mapname)
+        except cap_mod.CaptureError as exc:
+            return {"ok": False, "error": str(exc)}
+        self._source_overrides.pop((self._active_game, mapname), None)
+        return self.clear_map_cache(mapname)
+
+    def clear_map_cache(self, mapname: str) -> dict[str, Any]:
+        with self._bake_lock:
+            if self._bake_state["running"]:
+                return {"ok": False, "error": "Cannot clear map cache while a bake is running."}
+
+        try:
+            mapname = cap_mod.require_safe_map_name(mapname)
+        except cap_mod.CaptureError as exc:
+            return {"ok": False, "error": str(exc)}
+
+        work_root = self._effective_work_root().resolve()
+        target = (work_root / mapname).resolve()
+        if target.parent != work_root:
+            return {"ok": False, "error": f"Refusing to clear path outside work root: {mapname}"}
+
+        gid = self._active_game
+        self._preview_cache.pop((gid, mapname), None)
+        if self._source_overrides.get((gid, mapname)) == "work":
+            self._source_overrides.pop((gid, mapname), None)
+        if not target.exists() and not _is_junction_or_link(target):
+            return {
+                "ok": True,
+                "game": gid,
+                "map": mapname,
+                "work_dir": str(target),
+                "freed_mb": 0.0,
+                "existed": False,
+            }
+
+        # CRITICAL: unlink capture_root_* NTFS junctions inside target FIRST (shallow scan)
+        # before measuring bytes or removing the single map subfolder.
+        _cleanup_map_capture_roots(target)
+        freed = _safe_dir_size_bytes(target)
+        _safe_rmtree(target)
+        return {
+            "ok": True,
+            "game": gid,
+            "map": mapname,
+            "work_dir": str(target),
+            "freed_mb": round(freed / (1024.0 * 1024.0), 2),
+            "existed": True,
+        }
+
     def clear_temp_cache(self) -> dict[str, Any]:
         with self._bake_lock:
             if self._bake_state["running"]:
                 return {"ok": False, "error": "Cannot clear temp cache while a bake is running."}
 
+        gid = self._active_game
         work_root = self._effective_work_root()
+        for k in [k for k in self._preview_cache if k[0] == gid]:
+            self._preview_cache.pop(k, None)
+        for k in [k for k in self._source_overrides if k[0] == gid]:
+            self._source_overrides.pop(k, None)
         if not work_root.exists():
-            return {"ok": True, "work_root": str(work_root), "freed_mb": 0.0}
+            return {"ok": True, "game": gid, "work_root": str(work_root), "freed_mb": 0.0, "cleared_maps": 0}
 
         # CRITICAL: unlink all capture_root_* NTFS junctions FIRST (shallow scan, never rglob)
         # before measuring bytes or removing work_root.
-        _cleanup_capture_roots(work_root)
-        freed = _safe_dir_size_bytes(work_root)
-        _safe_rmtree(work_root)
+        map_dirs = _list_work_map_dirs(work_root, exclude_game_dirs=(gid == "iw5"))
+        cleared_maps = len(map_dirs)
+        has_sibling_games = gid == "iw5" and any(
+            (work_root / og).exists() for og in games_mod.GAME_ORDER if og != "iw5"
+        )
+        if has_sibling_games:
+            freed = 0
+            for p in list(work_root.glob("capture_root_*")):
+                if p.is_dir() and not _is_junction_or_link(p):
+                    try:
+                        cap_mod.remove_capture_root(p)
+                    except Exception:
+                        pass
+                    if p.exists():
+                        _safe_rmtree(p)
+            for child in list(work_root.iterdir()):
+                if child.name.lower() in games_mod.GAME_ORDER and child.name.lower() != "iw5":
+                    continue
+                if child.is_dir() and not _is_junction_or_link(child):
+                    _cleanup_map_capture_roots(child)
+                    freed += _safe_dir_size_bytes(child)
+                    _safe_rmtree(child)
+                elif _is_junction_or_link(child):
+                    _safe_rmtree(child)
+                else:
+                    try:
+                        freed += child.stat().st_size
+                        child.unlink()
+                    except OSError:
+                        pass
+        else:
+            _cleanup_capture_roots(work_root)
+            freed = _safe_dir_size_bytes(work_root)
+            _safe_rmtree(work_root)
         return {
             "ok": True,
+            "game": gid,
             "work_root": str(work_root),
             "freed_mb": round(freed / (1024.0 * 1024.0), 2),
+            "cleared_maps": cleared_maps,
         }
 
     # ------------------------------------------------------------------

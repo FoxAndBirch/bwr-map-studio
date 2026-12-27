@@ -34,6 +34,16 @@ sys.path[:0] = [
 ]
 
 import bnav  # noqa: E402
+from drop_lip_guard import (  # noqa: E402
+    DROP_LIP_CLEAR_Z_U,
+    DROP_LIP_HORIZ_MIN_FRAC,
+    DROP_LIP_HORIZ_PUSH_U,
+    DROP_LIP_LAND_Z_PAD_U,
+    DROP_LIP_MIN_DZ_U,
+    DROP_LIP_Z_LIFT_U,
+    eval_drop_lip_horiz_clear,
+    eval_drop_lip_vertical_clear,
+)
 import ehproto as ep  # noqa: E402
 import navmeasure_codec as nm  # noqa: E402
 import pure_db3_world as pdw  # noqa: E402
@@ -1184,6 +1194,7 @@ def drop_sweep_clears_solid_brushes(
     mask: int = MANTLE_SOLID_MASK,
     pen_eps_u: float = DROP_WALL_PEN_EPS_U,
     steps: int = DROP_WALL_SWEEP_STEPS,
+    include_end: bool = False,
 ) -> bool:
     """Offline horizontal solid-brush wall-pierce clearance gate for k=1 drops (z+18..70, strict pen > 1.0 u)."""
     if brushes is None:
@@ -1195,6 +1206,7 @@ def drop_sweep_clears_solid_brushes(
     z_hi = az + float(z_hi_off)
     eps = float(pen_eps_u)
     n_steps = max(2, int(steps))
+    end_si = n_steps + 1 if include_end else n_steps
     seg_lo = np.array([min(ax, bx) - r, min(ay, by) - r, z_lo], dtype=np.float64)
     seg_hi = np.array([max(ax, bx) + r, max(ay, by) + r, z_hi], dtype=np.float64)
 
@@ -1213,7 +1225,7 @@ def drop_sweep_clears_solid_brushes(
         p_counts = getattr(brushes, "brush_plane_count", None)
         cz = 0.5 * (z_lo + z_hi)
         hz = 0.5 * (z_hi - z_lo)
-        for si in range(1, n_steps):
+        for si in range(1, end_si):
             t = si / float(n_steps)
             cx = ax + (bx - ax) * t
             cy = ay + (by - ay) * t
@@ -1260,7 +1272,7 @@ def drop_sweep_clears_solid_brushes(
         filt_b.append((bx0, by0, bz0, bx1, by1, bz1))
     if not filt_b:
         return True
-    for si in range(1, n_steps):
+    for si in range(1, end_si):
         t = si / float(n_steps)
         cx = ax + (bx - ax) * t
         cy = ay + (by - ay) * t
@@ -1274,6 +1286,66 @@ def drop_sweep_clears_solid_brushes(
             ):
                 return False
     return True
+
+
+def drop_lip_clears_solid_brushes(
+    takeoff_xyz: list[float] | tuple[float, float, float],
+    landing_xyz: list[float] | tuple[float, float, float],
+    brushes: Any,
+    *,
+    radius_u: float = DROP_WALL_RADIUS_U,
+    mask: int = MANTLE_SOLID_MASK,
+    pen_eps_u: float = DROP_WALL_PEN_EPS_U,
+    steps: int = DROP_WALL_SWEEP_STEPS,
+) -> bool:
+    """Offline 2-part drop-lip clearance gate for k=1 drops with |dz| > 36 u.
+
+    (a) If the vertical standing hull at landing clears >= 18 u below takeoff Z, PASS.
+    (b) Otherwise (hull at landing overlaps the roof lip), require a 24 u horizontal push past
+        takeoff along drop yaw at z = tz + 0.5 to clear solid walls (rejects roof-lip/wall V-notches
+        like mp_derail link 1736 while preserving clean dxy=8 u walk-off drops).
+    """
+    if brushes is None:
+        return True
+    ax, ay, az = float(takeoff_xyz[0]), float(takeoff_xyz[1]), float(takeoff_xyz[2])
+    bx, by, bz = float(landing_xyz[0]), float(landing_xyz[1]), float(landing_xyz[2])
+    if (az - bz) <= float(DROP_LIP_MIN_DZ_U):
+        return True
+    # (a) Check whether vertical drop shaft at landing hits a lip within 18 u below takeoff Z
+    vert_clear = drop_sweep_clears_solid_brushes(
+        [bx, by, az],
+        [bx, by, az],
+        brushes,
+        radius_u=radius_u,
+        z_lo_off=-float(DROP_LIP_CLEAR_Z_U),
+        z_hi_off=float(DROP_LIP_Z_LIFT_U),
+        mask=mask,
+        pen_eps_u=pen_eps_u,
+        steps=2,
+        include_end=True,
+    )
+    if vert_clear:
+        return True
+    # (b) Vertical shaft hits lip -> require 24 u horizontal push along drop yaw to clear walls
+    dx, dy = bx - ax, by - ay
+    dxy = math.hypot(dx, dy)
+    if dxy < 1e-3:
+        return False
+    push = max(dxy, float(DROP_LIP_HORIZ_PUSH_U))
+    px = ax + (dx / dxy) * push
+    py = ay + (dy / dxy) * push
+    return drop_sweep_clears_solid_brushes(
+        [ax, ay, az],
+        [px, py, az],
+        brushes,
+        radius_u=radius_u,
+        z_lo_off=float(DROP_LIP_Z_LIFT_U),
+        z_hi_off=float(DROP_WALL_Z_HI_U) + float(DROP_LIP_Z_LIFT_U),
+        mask=mask,
+        pen_eps_u=pen_eps_u,
+        steps=steps,
+        include_end=True,
+    )
 
 
 def _drop_link_endpoints(L: dict[str, Any]) -> tuple[list[float], list[float]] | None:
@@ -1342,6 +1414,9 @@ def filter_drop_wall_clearance(
                 a, b, brushes,
                 radius_u=radius_u, z_lo_off=z_lo_off, z_hi_off=z_hi_off,
                 pen_eps_u=pen_eps_u, steps=steps,
+            ) or not drop_lip_clears_solid_brushes(
+                a, b, brushes,
+                radius_u=radius_u, pen_eps_u=pen_eps_u, steps=steps,
             ):
                 seg_ok[k] = False
 
@@ -1377,6 +1452,73 @@ def filter_drop_wall_clearance(
             for row_i, k in enumerate(rem):
                 if not bool(ok_d[row_i]):
                     seg_ok[k] = False
+
+            # 2-part drop-lip clearance guard for k=1 drops with |dz| > 36 u:
+            # (a) vertical drop shaft at landing (+-15 x 70); (b) if shaft hits lip (< 18 u drop),
+            # require 24 u horizontal push past takeoff along drop yaw to clear walls (frac >= 0.99).
+            lip_rem = [k for k in np.flatnonzero(seg_ok).tolist() if (segs[k][0][2] - segs[k][1][2]) > float(DROP_LIP_MIN_DZ_U)]
+            if lip_rem:
+                r_full = np.float32(radius_u)
+                h_full = np.float32(z_hi_off)
+                sv_arr = np.array(
+                    [[segs[k][1][0], segs[k][1][1], segs[k][0][2] + float(DROP_LIP_Z_LIFT_U)] for k in lip_rem],
+                    dtype=np.float32,
+                )
+                ev_arr = np.array(
+                    [[segs[k][1][0], segs[k][1][1], segs[k][1][2] + float(DROP_LIP_LAND_Z_PAD_U)] for k in lip_rem],
+                    dtype=np.float32,
+                )
+                mn_v = np.tile(np.array([-r_full, -r_full, np.float32(0.0)], np.float32), (len(lip_rem), 1))
+                mx_v = np.tile(np.array([r_full, r_full, h_full], np.float32), (len(lip_rem), 1))
+                st_v, raw_v = pure_tracesvc.ask(
+                    world,
+                    pure_tracesvc.questions(sv_arr, ev_arr, mn_v, mx_v, pure_tracesvc.MOVE_MASK, pure_tracesvc.NONE),
+                    workers=max(1, min(2, int(workers))),
+                )
+                n_err_v = int(np.sum(st_v != 0))
+                if n_err_v != 0:
+                    raise RuntimeError(f"{mapname}: pure_tracesvc drop-lip vertical probe had {n_err_v} host error(s)")
+                frac_v = raw_v[:, 0:4].copy().view("<f4")[:, 0]
+                allsolid_v = raw_v[:, 0x28] != 0
+                startsolid_v = raw_v[:, 0x29] != 0
+                tz_v = np.array([segs[k][0][2] for k in lip_rem], dtype=np.float64)
+                lz_v = np.array([segs[k][1][2] for k in lip_rem], dtype=np.float64)
+                vert_ok = eval_drop_lip_vertical_clear(tz_v, lz_v, frac_v, allsolid_v, startsolid_v)
+
+                lip_hit = [lip_rem[i] for i in range(len(lip_rem)) if not bool(vert_ok[i])]
+                if lip_hit:
+                    sh_arr = np.zeros((len(lip_hit), 3), dtype=np.float32)
+                    eh_arr = np.zeros((len(lip_hit), 3), dtype=np.float32)
+                    valid_dir = np.ones(len(lip_hit), dtype=bool)
+                    for row_i, k in enumerate(lip_hit):
+                        a, b = segs[k]
+                        dx, dy = b[0] - a[0], b[1] - a[1]
+                        dxy = math.hypot(dx, dy)
+                        if dxy < 1e-3:
+                            valid_dir[row_i] = False
+                            sh_arr[row_i] = [a[0], a[1], a[2] + float(DROP_LIP_Z_LIFT_U)]
+                            eh_arr[row_i] = sh_arr[row_i]
+                        else:
+                            push = max(dxy, float(DROP_LIP_HORIZ_PUSH_U))
+                            sh_arr[row_i] = [a[0], a[1], a[2] + float(DROP_LIP_Z_LIFT_U)]
+                            eh_arr[row_i] = [a[0] + (dx / dxy) * push, a[1] + (dy / dxy) * push, a[2] + float(DROP_LIP_Z_LIFT_U)]
+                    mn_h = np.tile(np.array([-r_full, -r_full, np.float32(0.0)], np.float32), (len(lip_hit), 1))
+                    mx_h = np.tile(np.array([r_full, r_full, h_full], np.float32), (len(lip_hit), 1))
+                    st_h, raw_h = pure_tracesvc.ask(
+                        world,
+                        pure_tracesvc.questions(sh_arr, eh_arr, mn_h, mx_h, pure_tracesvc.MOVE_MASK, pure_tracesvc.NONE),
+                        workers=max(1, min(2, int(workers))),
+                    )
+                    n_err_h = int(np.sum(st_h != 0))
+                    if n_err_h != 0:
+                        raise RuntimeError(f"{mapname}: pure_tracesvc drop-lip horiz probe had {n_err_h} host error(s)")
+                    frac_h = raw_h[:, 0:4].copy().view("<f4")[:, 0]
+                    allsolid_h = raw_h[:, 0x28] != 0
+                    startsolid_h = raw_h[:, 0x29] != 0
+                    horiz_ok = valid_dir & eval_drop_lip_horiz_clear(frac_h, allsolid_h, startsolid_h)
+                    for row_i, k in enumerate(lip_hit):
+                        if not bool(horiz_ok[row_i]):
+                            seg_ok[k] = False
 
     kept: list[dict[str, Any]] = []
     n_rej = 0
@@ -1581,12 +1723,44 @@ def selftest() -> int:
         "KB12 wide off-face drift (dxy=280u) must be rejected",
     )
 
+    # KG10-KG11 + KB13-KB14: 2-part drop-lip clearance guard (mp_derail link 1736 roof-lip/wall snag)
+    check(bool(eval_drop_lip_vertical_clear(118.9, 27.7, 0.90, False, False)), "KG10a clear vertical drop shaft passes")
+    check(not bool(eval_drop_lip_vertical_clear(118.9, 27.7, 0.026, False, False)), "KB13a lip-hit vertical drop shaft fails")
+    check(bool(eval_drop_lip_horiz_clear(1.0, False, False)), "KG10b clear 24 u horizontal push passes")
+    check(not bool(eval_drop_lip_horiz_clear(0.549, False, False)), "KB13b wall-blocked 24 u push (link 1736) fails")
+    derail_roof = (900.0, 300.0, 100.0, 968.0, 360.0, 118.9, 0x8000001)
+    derail_wall = (988.0, 300.0, 20.0, 1010.0, 370.0, 190.0, 0x8000001)
+    lk1736_bad = {"kind": BNA_KIND_DROP, "move_kind": "drop", "center_take": [960.0, 336.0, 118.9], "center_land": [968.0, 336.0, 27.7]}
+    lk_clean_8u = {"kind": BNA_KIND_DROP, "move_kind": "drop", "center_take": [960.0, 336.0, 118.9], "center_land": [968.0, 336.0, 27.7]}
+    lk_wide_32u = {"kind": BNA_KIND_DROP, "move_kind": "drop", "center_take": [960.0, 336.0, 118.9], "center_land": [992.0, 336.0, 27.7]}
+    # Confirm lk1736_bad passes the old a->b sweep (8 u stops short of wall at x=988) yet is caught by drop-lip guard!
+    check(
+        drop_sweep_clears_solid_brushes(lk1736_bad["center_take"], lk1736_bad["center_land"], [derail_roof, derail_wall]),
+        "KB13c precondition: 8 u a->b sweep stops short of x=988 wall",
+    )
+    check(
+        not drop_lip_clears_solid_brushes(lk1736_bad["center_take"], lk1736_bad["center_land"], [derail_roof, derail_wall]),
+        "KB14 mp_derail link-1736-style lip+wall V-notch must be rejected by drop-lip guard",
+    )
+    check(
+        drop_lip_clears_solid_brushes(lk_clean_8u["center_take"], lk_clean_8u["center_land"], [derail_roof]),
+        "KG10c clean dxy=8 u walk-off drop (no blocking wall within 24 u) must pass",
+    )
+    check(
+        drop_lip_clears_solid_brushes(lk_wide_32u["center_take"], lk_wide_32u["center_land"], [derail_roof]),
+        "KG11 wide dxy=32 u drop clearing lip vertically must pass",
+    )
+    kept_lip, rej_lip = filter_drop_wall_clearance("mp_derail", [lk1736_bad], brushes=[derail_roof, derail_wall])
+    check(rej_lip == 1 and not kept_lip, f"KB14b filter_drop_wall_clearance must reject lip+wall V-notch: rej={rej_lip}")
+    kept_lip_ok, rej_lip_ok = filter_drop_wall_clearance("mp_derail", [lk_clean_8u, lk_wide_32u], brushes=[derail_roof])
+    check(rej_lip_ok == 0 and len(kept_lip_ok) == 2, f"KG10d clean 8u & 32u drops must pass: rej={rej_lip_ok}")
+
     if fails:
         print("mapstudio layer1_bake selftest FAIL:")
         for f in fails:
             print("  -", f)
         return 1
-    print("mapstudio layer1_bake selftest PASS: k=3 mantle 15u solid-brush/hull landing-clearance + k=1 drop z+18..70 wall-pierce clearance + reactive ladder-descend KG+KB OK")
+    print("mapstudio layer1_bake selftest PASS: k=3 mantle 15u solid-brush/hull landing-clearance + k=1 drop wall-pierce & drop-lip clearance + reactive ladder-descend KG+KB OK")
     return 0
 
 
